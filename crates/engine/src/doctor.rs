@@ -79,8 +79,10 @@ pub struct Checkup {
     pub findings: Vec<Finding>,
     /// What couldn't be checked, and why.
     pub missing: Vec<String>,
-    /// Whether this Redis has what the fix needs.
+    /// Whether this server has what the fix needs.
     pub can_fix: bool,
+    /// Redis or Valkey.
+    pub server: crate::product::Product,
 }
 
 /// An expiry set on many keys at once, and all that's needed to undo it.
@@ -156,7 +158,10 @@ impl Server {
                 }
             }
             Err(e) if e.is_io_error() || e.is_connection_dropped() => return Err(e.into()),
-            Err(_) => missing.push("This user may not run SLOWLOG, so slow commands are missing.".into()),
+            Err(e) => missing.push(match crate::redis_map::refusal(&e) {
+                crate::redis_map::Refusal::User => "This user may not run SLOWLOG, so slow commands are missing.".into(),
+                crate::redis_map::Refusal::Server => "This server doesn’t run SLOWLOG, so slow commands are missing.".into(),
+            }),
         }
         if info.lfu() {
             if let Some(f) = hot(&shot.busiest) {
@@ -169,7 +174,7 @@ impl Server {
         if !measured_all {
             missing.push("This database is big, so keys were sampled. A single huge key can be missed.".into());
         }
-        Ok(Some(Checkup { at: now_ms(), keys: shot.total_keys, bytes: shot.root.bytes, measured_all, findings, missing, can_fix: info.major() >= 7 }))
+        Ok(Some(Checkup { at: now_ms(), keys: shot.total_keys, bytes: shot.root.bytes, measured_all, findings, missing, can_fix: info.major() >= 7, server: shot.server }))
     }
 
     /// Sets an expiry of about `days` on the keys under `path` that have none.
@@ -403,8 +408,9 @@ impl Info<'_> {
         self.text(name).parse().unwrap_or(0.0)
     }
 
+    /// Valkey counts as the Redis it forked from.
     fn major(&self) -> u32 {
-        self.text("redis_version").split('.').next().and_then(|v| v.parse().ok()).unwrap_or(0)
+        crate::product::redis_major(self.0)
     }
 
     fn lfu(&self) -> bool {

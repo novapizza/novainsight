@@ -2,7 +2,7 @@
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use nova_engine::redis_map::{Snapshot, scan};
+use nova_engine::redis_map::{Sizes, Snapshot, scan};
 
 #[tokio::test]
 #[ignore = "needs the local test servers"]
@@ -27,6 +27,26 @@ async fn redis_map_matches_the_server() {
     let never = find("cache", "image-meta");
     assert!((never.ttl[0] - never.keys).abs() < 0.01);
     assert_eq!(find("cache", "page").ttl[0], 0.0);
+}
+
+#[tokio::test]
+#[ignore = "needs the local test servers"]
+async fn redis_map_estimates_sizes_without_memory_usage() {
+    // Like ElastiCache Serverless, where nobody may run MEMORY or OBJECT.
+    let (user, password) = ("novainsight-test-limited", "limited-pw");
+    let mut con = redis::Client::open("redis://127.0.0.1:16379/0").unwrap().get_multiplexed_async_connection().await.unwrap();
+    let acl = |args: &[&str]| redis::cmd("ACL").arg(args).to_owned();
+    acl(&["SETUSER", user, "reset", "on", &format!(">{password}"), "~*", "+@all", "-memory", "-object"]).exec_async(&mut con).await.unwrap();
+    let mut last: Option<Snapshot> = None;
+    let scanned = scan(&format!("redis://{user}:{password}@127.0.0.1:16379/0"), Duration::from_millis(100), &AtomicBool::new(false), |s| last = Some(s)).await;
+    acl(&["DELUSER", user]).exec_async(&mut con).await.unwrap();
+    scanned.unwrap();
+    let s = last.unwrap();
+    assert_eq!(s.sizes, Sizes::Estimated);
+    assert!(s.missing.iter().any(|m| m.starts_with("This user may not run MEMORY USAGE, so sizes are estimated")), "{:?}", s.missing);
+    assert!(s.missing.iter().any(|m| m.starts_with("This user may not run OBJECT IDLETIME")), "{:?}", s.missing);
+    assert!(s.root.bytes > 0.0);
+    assert!(s.root.children.iter().all(|c| c.keys == 0.0 || c.bytes > 0.0));
 }
 
 #[tokio::test]

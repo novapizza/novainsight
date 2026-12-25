@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nova_engine::history::{Store, Version};
-use nova_engine::redis_keys::{Change, Found, KeyView, Server};
+use nova_engine::redis_keys::{Change, Filter, Found, KeyView, Server};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
@@ -68,8 +68,8 @@ pub fn set_read_only(id: u32, on: bool, keys: State<'_, Keys>) -> Result<()> {
 }
 
 #[tauri::command]
-pub async fn find_keys(id: u32, text: String, from: Option<String>, keys: State<'_, Keys>) -> Result<Found> {
-    keys.server(id)?.find(&text, from.as_deref()).await.map_err(self::text)
+pub async fn find_keys(id: u32, text: String, from: Option<String>, filter: Option<Filter>, keys: State<'_, Keys>) -> Result<Found> {
+    keys.server(id)?.find(&text, from.as_deref(), filter).await.map_err(self::text)
 }
 
 #[tauri::command]

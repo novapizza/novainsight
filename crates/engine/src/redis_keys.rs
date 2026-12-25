@@ -120,6 +120,16 @@ pub struct Found {
     pub next: Option<String>,
 }
 
+/// One group of keys, as the map colours them: a place in `Node::types`,
+/// `Node::ttl` or `Node::idle`.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(tag = "mode", content = "index", rename_all = "camelCase")]
+pub enum Filter {
+    Types(usize),
+    Ttl(usize),
+    Idle(usize),
+}
+
 #[derive(Debug, Serialize)]
 pub struct FoundKey {
     pub key: String,
@@ -200,41 +210,34 @@ impl Server {
         if self.lost(&r).await { view(&mut self.shared().await?, key).await } else { r }
     }
 
-    /// Keys whose name matches: part of a name, or a pattern when it has `*` or `?`.
+    /// Keys whose name matches: part of a name, or a pattern when it has `*` or `?`,
+    /// and that are in `filter`'s group when there is one.
     /// Stops after a page or a moment, whichever is first; pass `next` to go on.
-    pub async fn find(&self, text: &str, from: Option<&str>) -> Result<Found> {
-        let r = self.find_once(text, from).await;
-        if self.lost(&r).await { self.find_once(text, from).await } else { r }
+    pub async fn find(&self, text: &str, from: Option<&str>, filter: Option<Filter>) -> Result<Found> {
+        let r = self.find_once(text, from, filter).await;
+        if self.lost(&r).await { self.find_once(text, from, filter).await } else { r }
     }
 
-    async fn find_once(&self, text: &str, from: Option<&str>) -> Result<Found> {
+    async fn find_once(&self, text: &str, from: Option<&str>, filter: Option<Filter>) -> Result<Found> {
         let mut con = self.shared().await?;
-        let mut keys: Vec<Vec<u8>> = Vec::new();
+        let mut keys: Vec<FoundKey> = Vec::new();
         // A name typed in full is found at once, however big the database.
-        if from.is_none() && !text.is_empty() && cmd("EXISTS").arg(text).query_async(&mut con).await? {
-            keys.push(text.into());
+        let whole = from.is_none() && !text.is_empty() && cmd("EXISTS").arg(text).query_async::<bool>(&mut con).await?;
+        if whole {
+            keys.extend(kept(&mut con, vec![text.into()], filter).await?);
         }
         let pattern = if text.contains(['*', '?']) { text.to_owned() } else { format!("*{}*", literal(text)) };
         let started = Instant::now();
         let mut cursor = from.unwrap_or("0").to_owned();
         loop {
             let (next, page): (String, Vec<Vec<u8>>) = cmd("SCAN").arg(&cursor).arg("MATCH").arg(&pattern).arg("COUNT").arg(500).query_async(&mut con).await?;
-            keys.extend(page.into_iter().filter(|k| k != text.as_bytes()));
+            let page = page.into_iter().filter(|k| !(whole && k == text.as_bytes())).collect();
+            keys.extend(kept(&mut con, page, filter).await?);
             cursor = next;
             if cursor == "0" || keys.len() >= FIND_PAGE || started.elapsed() > FIND_TIME {
                 break;
             }
         }
-        let mut kinds: Vec<String> = Vec::with_capacity(keys.len());
-        for batch in keys.chunks(100) {
-            let mut p = pipe();
-            for k in batch {
-                p.cmd("TYPE").arg(k);
-            }
-            kinds.extend(p.query_async::<Vec<String>>(&mut con).await?);
-        }
-        // A key whose name isn't text can't make the trip to the window and back.
-        let keys = keys.into_iter().zip(kinds).filter(|(_, kind)| kind != "none").filter_map(|(k, kind)| Some(FoundKey { key: String::from_utf8(k).ok()?, kind: plain_kind(kind) })).collect();
         Ok(Found { keys, next: (cursor != "0").then_some(cursor) })
     }
 
@@ -362,6 +365,46 @@ async fn moment(con: &mut MultiplexedConnection, key: &str) -> Result<Moment> {
     Ok(Moment { view, dump })
 }
 
+/// The keys that still exist and are in `filter`'s group, with their types.
+async fn kept(con: &mut MultiplexedConnection, keys: Vec<Vec<u8>>, filter: Option<Filter>) -> Result<Vec<FoundKey>> {
+    use crate::redis_map::{idle_group, kind_of, ttl_group};
+    use redis::aio::ConnectionLike;
+    let mut out = Vec::with_capacity(keys.len());
+    for batch in keys.chunks(100) {
+        let mut p = pipe();
+        for k in batch {
+            p.cmd("TYPE").arg(k);
+            match filter {
+                Some(Filter::Ttl(_)) => drop(p.cmd("PTTL").arg(k)),
+                Some(Filter::Idle(_)) => drop(p.cmd("OBJECT").arg("IDLETIME").arg(k)),
+                _ => {}
+            }
+        }
+        let per = 1 + matches!(filter, Some(Filter::Ttl(_) | Filter::Idle(_))) as usize;
+        // Raw replies: a server that refuses OBJECT keeps the other answers.
+        let replies = con.req_packed_commands(&p, 0, batch.len() * per).await?;
+        for (k, r) in batch.iter().zip(replies.chunks(per)) {
+            let Some(redis::Value::SimpleString(kind)) = r.first() else { continue };
+            let Some(index) = kind_of(&kind[..]) else { continue };
+            let number = || match r.get(1) {
+                Some(redis::Value::Int(n)) => Some(*n),
+                _ => None,
+            };
+            let keep = match filter {
+                None => true,
+                Some(Filter::Types(i)) => index == i,
+                Some(Filter::Ttl(i)) => number().and_then(ttl_group) == Some(i),
+                Some(Filter::Idle(i)) => number().map(idle_group) == Some(i),
+            };
+            // A key whose name isn't text can't make the trip to the window and back.
+            if let (true, Ok(key)) = (keep, String::from_utf8(k.clone())) {
+                out.push(FoundKey { key, kind: plain_kind(kind.clone()) });
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn plain_kind(kind: String) -> String {
     if kind == "ReJSON-RL" { "json".into() } else { kind }
 }
@@ -371,8 +414,12 @@ async fn view(con: &mut MultiplexedConnection, key: &str) -> Result<Option<KeyVi
     if kind == "none" {
         return Ok(None);
     }
-    // Some users may not run this. Then the size is unknown, and unknown counts as big.
-    let bytes: Option<u64> = cmd("MEMORY").arg("USAGE").arg(key).query_async(con).await.unwrap_or(None);
+    // Some servers or users don't run MEMORY USAGE. Then the length of the
+    // key, measured on the server, stands in: see `KEY_SIZE`. Unknown counts as big.
+    let bytes: Option<u64> = match cmd("MEMORY").arg("USAGE").arg(key).query_async(con).await {
+        Ok(bytes) => bytes,
+        Err(_) => cmd("EVAL_RO").arg(crate::redis_map::KEY_SIZE).arg(1).arg(key).query_async::<i64>(con).await.ok().and_then(|n| u64::try_from(n).ok()),
+    };
     let mut v = KeyView { key: key.into(), kind: plain_kind(kind), ttl: (ttl >= 0).then_some(ttl), bytes, big: bytes.is_none_or(|b| b > BIG), ..KeyView::default() };
     let len = |c: &str| {
         let mut c = cmd(c);

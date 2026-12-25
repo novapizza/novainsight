@@ -1,5 +1,5 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
-import { usesMock } from "./api";
+import { type RedisServer, usesMock } from "./api";
 import { bytes, count, percent } from "./format";
 
 export type Finding =
@@ -20,6 +20,7 @@ export interface Checkup {
   findings: Finding[];
   missing: string[];
   canFix: boolean;
+  server: RedisServer;
 }
 
 export interface Fix {
@@ -93,7 +94,7 @@ function mock(): DoctorApi {
     { kind: "hot", keys: [{ key: "product:stock:hanoi:2041", uses: 214 }, { key: "product:stock:hanoi:2077", uses: 120 }] },
   ];
   return {
-    checkUp: (_, tell) => play<Checkup | null>(tell, 4.2e6, () => ({ at: Date.now(), keys: 4.2e6, bytes: 6.4e9, measuredAll: false, missing: ["This database is big, so keys were sampled. A single huge key can be missed."], canFix: true, findings: all.filter((f) => f.kind !== "neverExpires" || !fixes.some((x) => x.path.join() === f.path.join())) }), () => null),
+    checkUp: (_, tell) => play<Checkup | null>(tell, 4.2e6, () => ({ at: Date.now(), keys: 4.2e6, bytes: 6.4e9, measuredAll: false, missing: ["This database is big, so keys were sampled. A single huge key can be missed."], server: "Redis", canFix: true, findings: all.filter((f) => f.kind !== "neverExpires" || !fixes.some((x) => x.path.join() === f.path.join())) }), () => null),
     fixes: async () => fixes,
     expire(_, path, days, staleOnly, tell) {
       const fix = () => {

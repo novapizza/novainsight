@@ -14,11 +14,14 @@ const SHOP: [string, Leaf[]][] = [
 
 const at = (n: number, i: number, keys: number) => Array.from({ length: n }, (_, j) => (i === j ? keys : 0));
 const add = (a: number[], b: number[]) => a.map((x, i) => x + b[i]);
+type Picks = NonNullable<KeyNode["picks"]>;
+const noPicks = (): Picks => ({ types: at(8, -1, 0).map(() => []), ttl: at(4, -1, 0).map(() => []), idle: at(4, -1, 0).map(() => []) });
+const both = (a: Picks, b: Picks): Picks => ({ types: a.types.map((l, i) => [...l, ...b.types[i]].slice(0, 3)), ttl: a.ttl.map((l, i) => [...l, ...b.ttl[i]].slice(0, 3)), idle: a.idle.map((l, i) => [...l, ...b.idle[i]].slice(0, 3)) });
 
 function parent(name: string, children: KeyNode[]): KeyNode {
   return children.reduce<KeyNode>(
-    (p, c) => ({ ...p, keys: p.keys + c.keys, bytes: p.bytes + c.bytes, types: add(p.types, c.types), ttl: add(p.ttl, c.ttl), idle: add(p.idle, c.idle), examples: [...p.examples, ...c.examples.slice(0, 2)].slice(0, 6) }),
-    { name, keys: 0, bytes: 0, types: at(8, -1, 0), ttl: at(4, -1, 0), idle: at(4, -1, 0), examples: [], children },
+    (p, c) => ({ ...p, keys: p.keys + c.keys, bytes: p.bytes + c.bytes, types: add(p.types, c.types), ttl: add(p.ttl, c.ttl), idle: add(p.idle, c.idle), examples: [...p.examples, ...c.examples.slice(0, 2)].slice(0, 6), picks: both(p.picks!, c.picks ?? noPicks()) }),
+    { name, keys: 0, bytes: 0, types: at(8, -1, 0), ttl: at(4, -1, 0), idle: at(4, -1, 0), examples: [], picks: noPicks(), children },
   );
 }
 
@@ -29,7 +32,10 @@ export function mockRoot(): KeyNode {
       const sum = weights.reduce((a, b) => a + b, 0);
       const leaf = (n: string, f: number, path: string): KeyNode => {
         const keys = Math.max(1, Math.round(k * 1000 * f));
-        return { name: n, keys, bytes: mb * 1e6 * f, types: at(8, type, keys), ttl: at(4, ttl, keys), idle: at(4, idle, keys), examples: keys === 1 ? [path] : ["a91f07c2", "7c02e41d"].map((id) => `${path}:${id}`), children: [] };
+        const examples = keys === 1 ? [path] : ["a91f07c2", "7c02e41d"].map((id) => `${path}:${id}`);
+        const picks = noPicks();
+        [picks.types[type], picks.ttl[ttl], picks.idle[idle]] = [examples, examples, examples];
+        return { name: n, keys, bytes: mb * 1e6 * f, types: at(8, type, keys), ttl: at(4, ttl, keys), idle: at(4, idle, keys), examples, picks, children: [] };
       };
       return subs.length ? parent(name, subs.map((s, i) => leaf(s, weights[i] / sum, `${g}:${name}:${s}`))) : leaf(name, 1, `${g}:${name}`);
     })),
@@ -43,7 +49,7 @@ export function mockScan(onSnapshot: (s: Snapshot) => void): () => void {
   let step = 0;
   const timer = setInterval(() => {
     step++;
-    onSnapshot({ version: "8.2 (mock)", usedMemory: 7.1e9, totalKeys: root.keys, scanned: Math.round((root.keys * step) / 8), elapsedMs: step * 300, done: step === 8, missing: [], root });
+    onSnapshot({ server: "Redis", version: "8.2 (mock)", usedMemory: 7.1e9, sizes: "measured", totalKeys: root.keys, scanned: Math.round((root.keys * step) / 8), elapsedMs: step * 300, done: step === 8, missing: [], root });
     if (step === 8) clearInterval(timer);
   }, 300);
   return () => clearInterval(timer);

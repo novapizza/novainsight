@@ -32,6 +32,8 @@ interface ConnectionsApi {
   list(): Promise<Saved[]>;
   save(entry: Entry): Promise<Saved>;
   remove(id: string): Promise<void>;
+  /** A certificate file's full path, null when none is picked. */
+  pickCertificate(): Promise<string | null>;
   /** Where history goes, and what the user should know about it. */
   history(): Promise<{ inMemory: boolean; note: string | null }>;
 }
@@ -41,6 +43,7 @@ const engine: ConnectionsApi = {
   list: () => invoke("connections"),
   save: (entry) => invoke("save_connection", { entry }),
   remove: (id) => invoke("delete_connection", { id }),
+  pickCertificate: () => invoke("pick_certificate"),
   history: () => invoke("history_kept"),
 };
 
@@ -59,6 +62,7 @@ function mock(): ConnectionsApi {
     async remove(id) {
       list = list.filter((c) => c.id !== id);
     },
+    pickCertificate: async () => "/Users/you/certs/ap-southeast-1-bundle.pem",
     history: async () => ({ inMemory: true, note: null }),
   };
 }
@@ -81,8 +85,9 @@ export const engineOf = (address: string): Engine => {
 };
 
 /** What to tell about the way to a server. `weak` when others on the way could
- *  read along or pose as the server. */
-export function safetyText(engine: Engine, { local, way }: Safety): { text: string; weak: boolean } {
+ *  read along or pose as the server. With `fields`, the dialog has a field for
+ *  the certificate, so it isn't sent to the address for one. */
+export function safetyText(engine: Engine, { local, way }: Safety, fields = false): { text: string; weak: boolean } {
   switch (way) {
     case "open": {
       const how = { redis: "Use rediss:// for TLS.", postgres: "Leave out sslmode for TLS.", sqlserver: "Leave out encrypt for TLS." }[engine];
@@ -93,6 +98,7 @@ export function safetyText(engine: Engine, { local, way }: Safety): { text: stri
     case "unchecked":
       return { text: "Encrypted, but nobody checks that it’s the right server.", weak: !local };
     case "checked":
+      if (fields) return { text: engine === "sqlserver" ? "Encrypted and checked. Without a user, it signs in with Windows." : "Encrypted and checked.", weak: false };
       return { text: engine === "sqlserver" ? "Encrypted and checked. For a certificate of its own, add ?serverCertificate= and its path. Without a user, it signs in with Windows." : "Encrypted and checked. For an authority of your own, add ?sslrootcert= and the path of its certificate.", weak: false };
   }
 }

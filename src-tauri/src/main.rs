@@ -74,6 +74,7 @@ fn main() {
             connections::connections,
             connections::save_connection,
             connections::address_safety,
+            connections::pick_certificate,
             connections::delete_connection,
         ])
         .run(tauri::generate_context!())

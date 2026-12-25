@@ -18,12 +18,28 @@ export interface KeyNode {
   /** Keys used within an hour, a day, 30 days, longer ago. */
   idle: number[];
   examples: string[];
+  /** A few keys of each group, in the order of `types`, `ttl` and `idle`. */
+  picks?: { types: string[][]; ttl: string[][]; idle: string[][] };
   children: KeyNode[];
 }
 
+/** Keys of one group, as `Group` in groups.ts: a place in `types`, `ttl` or `idle`. */
+export interface KeyFilter {
+  mode: "types" | "ttl" | "idle";
+  index: number;
+}
+
+/** Valkey is the open-source fork of Redis. The engine tells them apart. */
+export type RedisServer = "Redis" | "Valkey";
+
 export interface Snapshot {
+  server: RedisServer;
+  /** The server's own version. */
   version: string;
-  usedMemory: number;
+  /** null when the server doesn't say, as on ElastiCache Serverless. */
+  usedMemory: number | null;
+  /** How key sizes were found. "none": every size is 0. */
+  sizes: "measured" | "estimated" | "none";
   totalKeys: number;
   scanned: number;
   elapsedMs: number;
@@ -96,7 +112,8 @@ export interface KeysApi {
   connect(url: string, readOnly: boolean): Promise<Server>;
   disconnect(id: number): Promise<void>;
   setReadOnly(id: number, on: boolean): Promise<void>;
-  find(id: number, text: string, from: string | null): Promise<Found>;
+  /** `filter` keeps only the keys of one group. */
+  find(id: number, text: string, from: string | null, filter?: KeyFilter | null): Promise<Found>;
   read(id: number, key: string): Promise<KeyView | null>;
   edit(id: number, key: string, changes: Change[]): Promise<KeyView | null>;
   remove(id: number, key: string): Promise<void>;
@@ -114,7 +131,7 @@ const engine: KeysApi = {
   connect: (url, readOnly) => invoke("connect", { url, readOnly }),
   disconnect: (id) => invoke("disconnect", { id }),
   setReadOnly: (id, on) => invoke("set_read_only", { id, on }),
-  find: (id, text, from) => invoke("find_keys", { id, text, from }),
+  find: (id, text, from, filter) => invoke("find_keys", { id, text, from, filter: filter ?? null }),
   read: (id, key) => invoke("read_key", { id, key }),
   edit: (id, key, changes) => invoke("edit_key", { id, key, changes }),
   remove: (id, key) => invoke("delete_key", { id, key }),

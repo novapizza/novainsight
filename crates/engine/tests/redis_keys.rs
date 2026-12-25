@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use nova_engine::history::Store;
-use nova_engine::redis_keys::{Change, KeyError, KeyView, Server};
+use nova_engine::redis_keys::{Change, Filter, KeyError, KeyView, Server};
 use redis::aio::MultiplexedConnection;
 
 const URL: &str = "redis://127.0.0.1:16379/9";
@@ -170,7 +170,7 @@ async fn finds_keys_and_reads_big_ones_in_part() {
     let (s, h, mut con) = setup().await;
     run(&mut con, "DEL f:big").await;
     run(&mut con, "SET f:[odd]*name 1").await;
-    let names = async |t: &str| s.find(t, None).await.unwrap().keys.into_iter().map(|k| k.key).collect::<Vec<_>>();
+    let names = async |t: &str| s.find(t, None, None).await.unwrap().keys.into_iter().map(|k| k.key).collect::<Vec<_>>();
     assert_eq!(names("[odd]").await, ["f:[odd]*name"], "brackets are part of the name");
     assert_eq!(names("f:?odd*").await, ["f:[odd]*name"], "a star makes it a pattern");
     let mut p = redis::pipe();
@@ -191,4 +191,27 @@ async fn finds_keys_and_reads_big_ones_in_part() {
     let st = s.read("f:s").await.unwrap().unwrap().stream.unwrap();
     assert_eq!(st.entries[0].fields, [("order".to_owned(), "1".to_owned())]);
     assert!(st.groups[0].name == "emails" && st.groups[0].lag.is_some());
+}
+
+#[tokio::test]
+#[ignore = "needs the local test servers"]
+async fn finds_only_the_keys_of_a_group() {
+    let (s, _, mut con) = setup().await;
+    for line in ["DEL g:never g:hour g:day g:hash", "SET g:never 1", "SET g:hour 1 EX 600", "SET g:day 1 EX 7200", "HSET g:hash a 1"] {
+        run(&mut con, line).await;
+    }
+    let names = async |filter| {
+        let mut keys: Vec<String> = s.find("g:*", None, Some(filter)).await.unwrap().keys.into_iter().map(|k| k.key).collect();
+        keys.sort();
+        keys
+    };
+    assert_eq!(names(Filter::Ttl(0)).await, ["g:hash", "g:never"], "never expires");
+    assert_eq!(names(Filter::Ttl(1)).await, ["g:hour"]);
+    assert_eq!(names(Filter::Ttl(2)).await, ["g:day"]);
+    assert_eq!(names(Filter::Types(1)).await, ["g:hash"]);
+    assert_eq!(names(Filter::Idle(0)).await, ["g:day", "g:hash", "g:hour", "g:never"], "all used just now");
+    assert!(names(Filter::Idle(3)).await.is_empty());
+    // The way the window sends it.
+    let f: Filter = serde_json::from_str(r#"{"mode":"ttl","index":0}"#).unwrap();
+    assert_eq!(f, Filter::Ttl(0));
 }

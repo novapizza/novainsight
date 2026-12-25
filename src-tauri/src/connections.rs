@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex};
 use nova_engine::address::{Safety, join, safety, same_server, split};
 use nova_engine::history::Store;
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use tauri::{State, WebviewWindow};
+use tauri_plugin_dialog::DialogExt;
 
 use crate::queries::Queries;
 use crate::vault::Vault;
@@ -204,6 +205,14 @@ pub async fn connections(book: State<'_, Book>) -> Result<Vec<Saved>> {
 #[tauri::command]
 pub fn address_safety(address: String) -> Option<Safety> {
     safety(&address).ok()
+}
+
+/// Asks for a certificate file. Its full path, or None when the user doesn't pick one.
+#[tauri::command]
+pub async fn pick_certificate(window: WebviewWindow) -> Result<Option<String>> {
+    let ask = window.dialog().file().set_parent(&window).set_title("Choose a certificate").add_filter("Certificate", &["pem", "crt", "cer"]);
+    let picked = tauri::async_runtime::spawn_blocking(move || ask.blocking_pick_file()).await.map_err(|e| e.to_string())?;
+    picked.map(|p| p.into_path().map(|p| p.display().to_string()).map_err(|e| e.to_string())).transpose()
 }
 
 #[tauri::command]

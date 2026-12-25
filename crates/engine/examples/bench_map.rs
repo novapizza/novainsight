@@ -66,7 +66,7 @@ async fn main() {
     let work: Vec<_> = work.into_iter().zip(server_time().await).map(|((c, n0, t0), (_, n, t))| (c, n - n0, t - t0)).collect();
 
     let end = shots.last().unwrap();
-    println!("Redis {}, {} keys, {:.2} GB used", end.version, end.total_keys, end.used_memory as f64 / 1e9);
+    println!("{:?} {}, {} keys, {:.2} GB used", end.server, end.version, end.total_keys, end.used_memory.unwrap_or(0) as f64 / 1e9);
     println!("first picture   {first} ms, from {} keys", shots[0].scanned);
     println!("full scan       {:.1} s, {} pictures", end.elapsed_ms as f64 / 1000.0, shots.len());
     println!("sizes add up to {:.2} GB", end.root.bytes / 1e9);

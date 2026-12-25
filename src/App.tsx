@@ -13,6 +13,7 @@ import { KeyMap, type Path, type Size } from "./KeyMap";
 import { Keys } from "./Keys";
 import { Logo } from "./Logo";
 import { BUTTON, Confirm, ICON_BUTTON, type Message, ROW, Segments, Toast } from "./parts";
+import { type Group, groupLabel, hasAny, only } from "./groups";
 import { drafts, queriesApi, type SavedQuery } from "./queries";
 import { Query, type Wish } from "./Query";
 import { type Settings, settingsApi } from "./settings";
@@ -31,7 +32,7 @@ function Fact({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
-function Inspector({ node, path, total, onOpen, onBrowse, onKey }: { node: KeyNode; path: Path; total: number; onOpen: (p: Path) => void; onBrowse: () => void; onKey: (key: string) => void }) {
+function Inspector({ node, path, total, sizes, group, onOpen, onBrowse, onKey }: { node: KeyNode; path: Path; total: number; sizes: Snapshot["sizes"]; group: Group | null; onOpen: (p: Path) => void; onBrowse: () => void; onKey: (key: string) => void }) {
   const never = node.keys > 0 ? node.ttl[0] / node.keys : 0;
   const type = dominant(node, "types");
   const mixed = node.types.filter((n) => n > node.keys * 0.01).length > 1;
@@ -48,10 +49,10 @@ function Inspector({ node, path, total, onOpen, onBrowse, onKey }: { node: KeyNo
         )}
       </div>
       <dl className="shrink-0 rounded-lg border border-line">
-        <Fact label="Memory">{bytes(node.bytes)}</Fact>
-        <Fact label="Share of all keys' memory">{percent(node.bytes, total)}</Fact>
+        {sizes !== "none" && <Fact label={sizes === "estimated" ? "Memory, estimated" : "Memory"}>{bytes(node.bytes)}</Fact>}
+        {sizes !== "none" && <Fact label="Share of all keys' memory">{percent(node.bytes, total)}</Fact>}
         <Fact label="Keys">{count(node.keys)}</Fact>
-        <Fact label="Average size">{bytes(node.keys ? node.bytes / node.keys : 0)}</Fact>
+        {sizes !== "none" && <Fact label="Average size">{bytes(node.keys ? node.bytes / node.keys : 0)}</Fact>}
         <Fact label="Never expire">{percent(node.ttl[0], node.keys)}</Fact>
         <Fact label="Mostly used">{["within 1 hour", "within 1 day", "within 30 days", "longer ago"][idle] ?? "not known"}</Fact>
       </dl>
@@ -61,20 +62,20 @@ function Inspector({ node, path, total, onOpen, onBrowse, onKey }: { node: KeyNo
           These keys never expire. They stay in memory until something deletes them.
         </p>
       )}
-      <button className={`${BUTTON} self-start`} onClick={onBrowse}>Browse keys</button>
+      <button className={`${BUTTON} self-start`} onClick={onBrowse}>{group ? `Browse keys, ${groupLabel(group).toLowerCase()}` : "Browse keys"}</button>
       {node.children.length > 0 && (
         <div className="flex flex-col">
           <h3 className="pb-1 font-semibold text-fg">Inside</h3>
           {node.children.slice(0, 12).map((c) => (
             <button key={c.name} onClick={() => onOpen([...path, c.name])} className={`${ROW} h-7 hover:bg-toolbar-hover`}>
               <span className="min-w-0 flex-1 truncate">{c.name || "(no prefix)"}</span>
-              <span className="text-[10px]">{bytes(c.bytes)}</span>
+              <span className="text-[10px]">{sizes === "none" ? `${count(c.keys)} keys` : bytes(c.bytes)}</span>
             </button>
           ))}
         </div>
       )}
       <div className="flex flex-col gap-1">
-        <h3 className="pb-1 font-semibold text-fg">Example keys</h3>
+        <h3 className="pb-1 font-semibold text-fg">{group ? `Example keys, ${groupLabel(group).toLowerCase()}` : "Example keys"}</h3>
         {node.examples.map((k) => (
           <button key={k} onClick={() => onKey(k)} className={`${ROW} h-7 font-mono hover:bg-toolbar-hover`}><span className="truncate">{k}</span></button>
         ))}
@@ -90,7 +91,17 @@ export function App() {
   const [shot, setShot] = useState<Snapshot | null>(null);
   const [error, setError] = useState("");
   const [size, setSize] = useState<Size>("bytes");
+  // Without sizes the map can only show key counts.
+  const sizes = shot?.sizes ?? "measured";
+  const shown: Size = sizes === "none" ? "keys" : size;
   const [mode, setMode] = useState<Mode>("types");
+  /** The group the map is filtered to. It only counts while its colour mode is shown. */
+  const [group, setGroup] = useState<Group | null>(null);
+  const active = group?.mode === mode ? group : null;
+  // A group's bytes are a share of its prefixes' bytes.
+  const about = sizes === "estimated" || active ? "about " : "";
+  /** What the Keys screen keeps, when it was opened from a filtered map. */
+  const [keyFilter, setKeyFilter] = useState<Group | null>(null);
   const [zoom, setZoom] = useState<Path>([]);
   const [selected, setSelected] = useState<Path>([]);
   const [screen, setScreen] = useState<"map" | "keys" | "doctor">("map");
@@ -186,7 +197,8 @@ export function App() {
   const lock = (on: boolean) => {
     if (server) keysApi.setReadOnly(server.id, on).then(() => setReadOnly(on), (e) => setMessage({ kind: "error", text: "Couldn’t change that", reason: String(e) }));
   };
-  const browse = (text: string, key: string | null) => {
+  const browse = (text: string, key: string | null, filter: Group | null = null) => {
+    setKeyFilter(filter);
     setSearch(text);
     setOpenKey(key);
     setScreen("keys");
@@ -203,6 +215,8 @@ export function App() {
     }
     setZoom([]);
     setSelected([]);
+    setGroup(null);
+    setKeyFilter(null);
     setCurrent(c);
     setRun((n) => n + 1);
     then?.();
@@ -243,12 +257,14 @@ export function App() {
     setSelected(p);
   }, []);
 
+  // Only the keys of the picked group, when there is one.
+  const view = useMemo(() => (shot && active ? only(shot.root, active) : (shot?.root ?? null)), [shot, active]);
   // A prefix can drop out of a later picture; fall back to one that's there.
-  const zoomed = (shot && find(shot.root, zoom)) || shot?.root;
-  const zoomPath = useMemo(() => (shot && find(shot.root, zoom) ? zoom : []), [shot, zoom]);
-  const picked = shot && find(shot.root, selected) ? selected : [];
-  const node = shot && find(shot.root, picked);
-  const legend = LEGEND[mode].filter((_, i) => mode !== "types" || (shot?.root.types[i] ?? 0) > 0);
+  const zoomed = (view && find(view, zoom)) || view;
+  const zoomPath = useMemo(() => (view && find(view, zoom) ? zoom : []), [view, zoom]);
+  const picked = view && find(view, selected) ? selected : [];
+  const node = view && find(view, picked);
+  const legend = LEGEND[mode].map((l, index) => ({ ...l, index })).filter((l) => mode !== "types" || (shot?.root.types[l.index] ?? 0) > 0);
   const servers = useMemo(() => [...saved, ...localServers], [saved]);
 
   return (
@@ -284,10 +300,10 @@ export function App() {
           <button className={`${BUTTON} mt-2`} onClick={() => setEditing("new")}><Plus size={16} /> Add connection</button>
           {sql && <div ref={setSidebar} className="flex flex-col" />}
           {!sql && screen === "map" && shot && <h2 className="px-2.5 pt-3.5 pb-1 font-semibold text-fg">Biggest prefixes</h2>}
-          {!sql && screen === "map" && shot?.root.children.slice(0, 20).map((g) => (
+          {!sql && screen === "map" && view?.children.slice(0, 20).map((g) => (
             <button key={g.name} onClick={() => zoomTo([g.name])} className={`${ROW} h-7 hover:bg-toolbar-hover`}>
               <span className="min-w-0 flex-1 truncate">{g.name || "(no prefix)"}</span>
-              <span className="text-[10px] tabular-nums">{bytes(g.bytes)}</span>
+              <span className="text-[10px] tabular-nums">{shown === "bytes" ? bytes(g.bytes) : count(g.keys)}</span>
             </button>
           ))}
         </nav>
@@ -296,7 +312,7 @@ export function App() {
         {!sql && (screen === "keys" || (screen === "doctor" && !server)) && (
           <main className="flex min-w-0 flex-1">
             {server && current ? (
-              <Keys key={server.id} server={server} env={current.env} readOnly={readOnly} onReadOnly={lock} search={search} onSearch={setSearch} open={openKey} onOpen={setOpenKey} say={setMessage} inMemory={inMemory} />
+              <Keys key={server.id} server={server} env={current.env} readOnly={readOnly} onReadOnly={lock} search={search} onSearch={setSearch} filter={keyFilter} onFilter={setKeyFilter} open={openKey} onOpen={setOpenKey} say={setMessage} inMemory={inMemory} />
             ) : (
               <div className="flex flex-1 items-center justify-center bg-content p-6">
                 {serverError ? <p role="alert" className="max-w-lg rounded-lg border border-line bg-danger-subtle px-3 py-2 text-fg select-text">{serverError}</p> : current ? "Connecting…" : `Pick or add a connection to ${screen === "keys" ? "see its keys" : "check it"}`}
@@ -306,7 +322,7 @@ export function App() {
         )}
         {!sql && screen === "map" && <main className="flex min-w-0 flex-1 flex-col bg-content">
           <div className="flex shrink-0 flex-wrap items-center gap-x-10 gap-y-2.5 border-b border-line bg-toolbar p-2.5">
-            <Segments label="Size" value={size} onPick={setSize} options={[["bytes", "Memory"], ["keys", "Keys"]]} />
+            <Segments label="Size" value={shown} onPick={setSize} options={sizes === "none" ? [["keys", "Keys"]] : [["bytes", "Memory"], ["keys", "Keys"]]} />
             <Segments label="Colour" value={mode} onPick={setMode} options={[["types", "Type"], ["ttl", "Expiry"], ["idle", "Last used"]]} />
             <button className={`${BUTTON} ml-auto`} disabled={!current} onClick={() => setRun((n) => n + 1)}>
               <RefreshCw size={16} /> Scan again
@@ -321,18 +337,24 @@ export function App() {
                       <ChevronLeft size={16} />
                     </button>
                   )}
-                  <h2 className="text-sm font-semibold text-fg">{zoomPath.length ? `${zoomPath.join(":")}, ${bytes(zoomed.bytes)}` : `Where ${bytes(zoomed.bytes)} of memory goes`}</h2>
+                  <h2 className="text-sm font-semibold text-fg">{zoomPath.length ? `${zoomPath.join(":")}, ${shown === "bytes" ? `${about}${bytes(zoomed.bytes)}` : `${count(zoomed.keys)} keys`}` : shown === "bytes" ? `Where ${about}${bytes(zoomed.bytes)} of memory goes` : `Where ${count(zoomed.keys)} keys are`}</h2>
                 </div>
-                {legend.map((l) => (
-                  <span key={l.role} className="flex items-center gap-1.5 text-[11px]">
-                    <span className="size-2.5 rounded-[3px]" style={{ background: `var(${l.role})` }} />
-                    {l.label}
-                  </span>
-                ))}
+                {legend.map((l) => {
+                  const g = { mode, index: l.index };
+                  const on = active?.index === l.index;
+                  return (
+                    // Shows only the keys of this group; again to show all.
+                    <button key={l.role} aria-pressed={on} disabled={!hasAny(shot.root, g)} title={on ? "Show all keys" : `Show only: ${l.label}`} onClick={() => setGroup(on ? null : g)} className={`flex h-6 items-center gap-1.5 rounded-md px-1.5 text-[11px] enabled:hover:bg-toolbar-hover disabled:opacity-40 ${on ? "bg-elevated text-fg ring-1 ring-line-strong" : active ? "opacity-50" : ""}`}>
+                      <span className="size-2.5 rounded-[3px]" style={{ background: `var(${l.role})` }} />
+                      {l.label}
+                    </button>
+                  );
+                })}
+                {active && <button className={`${BUTTON} h-6!`} onClick={() => setGroup(null)}>Show all</button>}
               </div>
               <div className="min-h-0 flex-1 p-2.5">
                 <div className="relative h-full">
-                  <KeyMap root={zoomed} rootPath={zoomPath} size={size} mode={mode} selected={picked} light={light} onSelect={setSelected} onZoom={zoomTo} />
+                  <KeyMap root={zoomed} rootPath={zoomPath} size={shown} mode={mode} selected={picked} light={light} onSelect={setSelected} onZoom={zoomTo} />
                 </div>
               </div>
             </>
@@ -342,6 +364,11 @@ export function App() {
                 <p role="alert" className="max-w-lg rounded-lg border border-line bg-danger-subtle px-3 py-2 text-fg select-text">{error}</p>
               ) : !current ? (
                 "Pick or add a connection to see its map"
+              ) : shot && active ? (
+                <>
+                  No keys found for “{groupLabel(active)}”
+                  <button className={BUTTON} onClick={() => setGroup(null)}>Show all</button>
+                </>
               ) : shot ? (
                 "This database has no keys"
               ) : (
@@ -354,15 +381,15 @@ export function App() {
               <div className="h-0.5 bg-fg-tertiary" style={{ width: shot.done ? 0 : `${Math.min(100, (shot.scanned / Math.max(1, shot.totalKeys)) * 100)}%` }} />
               <div className="flex flex-wrap gap-x-6 gap-y-1 px-3.5 py-1.5">
                 <span>{count(shot.totalKeys)} keys</span>
-                <span>{bytes(shot.usedMemory)} used by Redis {shot.version}</span>
+                <span>{shot.usedMemory === null ? `${shot.server} ${shot.version}, memory use not reported` : `${bytes(shot.usedMemory)} used by ${shot.server} ${shot.version}`}</span>
                 {error && <span role="alert" className="text-danger-text">{error}</span>}
                 {shot.missing.map((m) => <span key={m} className="text-warning-text">{m}</span>)}
-                <span className="ml-auto">{shot.done ? `Scanned in ${(shot.elapsedMs / 1000).toFixed(1)}s, sizes estimated from a sample` : error ? "Scan stopped" : `Scanning, ${count(shot.scanned)} of ${count(shot.totalKeys)}`}</span>
+                <span className="ml-auto">{shot.done ? `Scanned in ${(shot.elapsedMs / 1000).toFixed(1)}s${sizes === "none" ? "" : ", sizes estimated from a sample"}` : error ? "Scan stopped" : `Scanning, ${count(shot.scanned)} of ${count(shot.totalKeys)}`}</span>
               </div>
             </footer>
           )}
         </main>}
-        {!sql && screen === "map" && shot && node && <Inspector node={node} path={picked} total={shot.root.bytes} onOpen={setSelected} onBrowse={() => browse(prefixPattern(picked), null)} onKey={(k) => browse(prefixPattern(picked), k)} />}
+        {!sql && screen === "map" && shot && node && <Inspector node={node} path={picked} total={view?.bytes ?? 0} sizes={sizes} group={active} onOpen={setSelected} onBrowse={() => browse(prefixPattern(picked), null, active)} onKey={(k) => browse(prefixPattern(picked), k, active)} />}
       </div>
       <footer className="h-[15px] shrink-0 border-t border-line bg-elevated text-center text-[8px] leading-[14px] text-fg-faint">Go on, look inside</footer>
       {editing && <ConnectionDialog inMemory={inMemory} old={editing === "new" ? undefined : editing} queries={editing === "new" ? 0 : queries.filter((q) => q.connection === `saved:${editing.id}`).length} onSaved={onSaved} onDeleted={() => editing !== "new" && onDeleted(editing.id)} onCancel={() => setEditing(null)} />}
