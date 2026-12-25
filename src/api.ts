@@ -34,7 +34,7 @@ export interface Snapshot {
 
 export type Environment = "Local" | "Staging" | "Production";
 
-export type Engine = "redis" | "postgres";
+export type Engine = "redis" | "postgres" | "sqlserver";
 
 export interface Connection {
   engine: Engine;
@@ -141,12 +141,14 @@ export const localServers: Connection[] = usesMock
       { engine: "redis", name: "mock-prod", detail: "Made-up data, production", url: "mock:prod", env: "Production" },
       { engine: "postgres", name: "mock-orders", detail: "Made-up tables, no server", url: "mock:orders", env: "Local" },
       { engine: "postgres", name: "mock-orders-prod", detail: "Made-up tables, production", url: "mock:orders-prod", env: "Production" },
+      { engine: "sqlserver", name: "mock-billing", detail: "Made-up tables, SQL Server", url: "mock:billing", env: "Local" },
     ]
   : import.meta.env.DEV
     ? [
         { engine: "redis", name: "local-shop", detail: "Test server, 50K keys", url: "redis://127.0.0.1:16379/0", env: "Local" },
         { engine: "redis", name: "local-big", detail: "Test server, 5M keys", url: "redis://127.0.0.1:16379/1", env: "Local" },
         { engine: "postgres", name: "local-orders", detail: "Test server, PostgreSQL", url: "postgres://nova:nova-dev@127.0.0.1:15432/shop", env: "Local" },
+        { engine: "sqlserver", name: "local-billing", detail: "Test server, SQL Server", url: "sqlserver://sa:Nova-dev-2026@127.0.0.1:11433/Billing?trustServerCertificate=true", env: "Local" },
       ]
     : [];
 

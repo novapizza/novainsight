@@ -100,8 +100,19 @@ async fn read_only_cannot_be_talked_around() {
     // Locking has to wait for an open transaction.
     assert_eq!(run(&db, "begin").await.unwrap().0.transaction, Transaction::Open);
     assert_eq!(run(&db, "delete from t_ro.t").await.unwrap_err().kind, Trouble::Confirm);
+    // Reads stay free of questions, and what only looks like one doesn't get by.
+    assert_eq!(first(&run(&db, "select count(*) from t_ro.t").await.unwrap().1), "2");
+    for sql in ["select t_ro.sneak()", "explain analyze delete from t_ro.t", "with x as (delete from t_ro.t returning n) select * from x", "/* /* */ begin */ delete from t_ro.t"] {
+        let e = run(&db, sql).await.unwrap_err();
+        assert_eq!((e.kind, e.transaction), (Trouble::Confirm, Transaction::Open), "{sql}");
+    }
+    assert!(run(&db, "select set_config('transaction_read_only', 'off', true), t_ro.sneak()").await.is_err());
+    assert_eq!(first(&run(&db, "select count(*) from t_ro.t").await.unwrap().1), "2");
     assert!(db.set_read_only(true).await.is_err());
+    // Confirmed, the transaction can still write.
+    assert_eq!(db.run("delete from t_ro.t", true, |_| {}).await.unwrap().rows, 2);
     assert_eq!(run(&db, "rollback").await.unwrap().0.transaction, Transaction::None);
+    assert_eq!(run(&db, "/* /* */ begin */ delete from t_ro.t").await.unwrap_err().kind, Trouble::Confirm);
     db.set_read_only(true).await.unwrap();
     run(&admin, "drop schema t_ro cascade").await.unwrap();
 }

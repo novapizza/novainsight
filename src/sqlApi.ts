@@ -11,7 +11,7 @@ export interface Column {
   num: number | null;
 }
 
-/** Values as PostgreSQL writes them, null for NULL. */
+/** Values as the server writes them, null for NULL. */
 export type Row = (string | null)[];
 
 export type Transaction = "none" | "open" | "failed";
@@ -23,6 +23,8 @@ export interface Outcome {
   cut: boolean;
   notices: string[];
   transaction: Transaction;
+  /** It returned columns, even if no rows. */
+  hasColumns: boolean;
 }
 
 export interface SqlError {

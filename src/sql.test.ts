@@ -1,9 +1,9 @@
 import { expect, test } from "vitest";
 import { mockSchema as schema } from "./mockSql";
-import { arrange, describe, ident, offsetOf, outcomeText, startAt, statementAt, statements, trailSql, ways } from "./sql";
+import { arrange, describe, firstRows, ident, offsetOf, outcomeText, startAt, statementAt, statements, trailSql, ways } from "./sql";
 import type { Column } from "./sqlApi";
 
-const cut = (t: string) => statements(t).map((r) => t.slice(r.from, r.to));
+const cut = (t: string, engine: "postgres" | "sqlserver" = "postgres") => statements(t, engine).map((r) => t.slice(r.from, r.to));
 const columns = (table: number, ...nums: number[]): Column[] => nums.map((num) => ({ name: schema.tables[table - 1].columns[num - 1].name, type: "", numeric: num !== 3, table, num }));
 
 test("splits statements only where they end", () => {
@@ -14,6 +14,17 @@ test("splits statements only where they end", () => {
   expect(cut("do $x$ begin; $$;$$ end $x$; select a$b$c")).toEqual(["do $x$ begin; $$;$$ end $x$", "select a$b$c"]);
   expect(cut("-- nothing;\n ;; ")).toEqual([]);
   expect(cut("select 'open; ")).toEqual(["select 'open; "]);
+});
+
+test("splits T-SQL at GO, and keeps batches whole that need it", () => {
+  const ms = (t: string) => cut(t, "sqlserver");
+  expect(ms("select 1; select [a]];b];\nGO\nselect 3\ngo 5 -- x\nselect '\ngo later'")).toEqual(["select 1", "select [a]];b]", "select 3", "select '\ngo later'"]);
+  expect(ms("declare @x int = 1; select @x;\ngo\nselect 2; select 3")).toEqual(["declare @x int = 1; select @x", "select 2", "select 3"]);
+  expect(ms("begin tran; update t set a = 1; commit")).toHaveLength(3);
+  expect(ms("if 1 = 1 begin select 1; select 2; end")).toHaveLength(1);
+  expect(ms("drop table if exists a; select 1")).toHaveLength(2);
+  expect(ms("create or alter procedure p as select 1; select 2")).toHaveLength(1);
+  expect(ms("select 'declare'; select $1; select e'")).toHaveLength(3);
 });
 
 test("runs the statement at the cursor", () => {
@@ -48,7 +59,16 @@ test("walks from a row and writes the walk as SQL", () => {
 });
 
 test("quotes names that need it", () => {
-  expect(["orders", "Order", "user", 'a"b'].map(ident)).toEqual(["orders", '"Order"', '"user"', '"a""b"']);
+  expect(["orders", "Order", "user", 'a"b'].map((n) => ident(n))).toEqual(["orders", '"Order"', '"user"', '"a""b"']);
+});
+
+test("writes SQL the way each server reads it", () => {
+  const t = schema.tables[2];
+  expect(firstRows(t, "postgres")).toBe("select *\nfrom orders\nlimit 100");
+  expect(firstRows({ ...t, schema: "dbo", name: "Order" }, "sqlserver")).toBe("select top (100) *\nfrom [Order]");
+  expect(["Orders", "a]b", "user"].map((n) => ident(n, "sqlserver"))).toEqual(["Orders", "[a]]b]", "[user]"]);
+  const s = { ...schema, tables: [{ ...schema.tables[0], schema: "dbo", columns: [{ num: 1, name: "id", type: "nvarchar(20)" }] }] };
+  expect(trailSql([{ table: 1, columns: [1], values: ["Hà"], via: null }], s, "sqlserver")).toContain("t1.id = N'Hà'");
 });
 
 test("describes rows without repeating what's known", () => {

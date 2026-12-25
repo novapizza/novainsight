@@ -27,7 +27,7 @@ const data: Record<number, Row[]> = {
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/** Understands `select … from <table> … limit <n>` and shows all of the table's columns. */
+/** Understands `select … from <table> … limit <n>`, or `top (<n>)`, and shows all of the table's columns. */
 export function mockSql(): SqlApi {
   const open = new Map<number, { readOnly: boolean; production: boolean }>();
   let ids = 0;
@@ -47,20 +47,20 @@ export function mockSql(): SqlApi {
       const fail = (kind: SqlError["kind"], message: string, position: number | null = null): never => {
         throw { kind, message, help: null, position, transaction: "none" } satisfies SqlError;
       };
-      const done: Outcome = { rows: 0, elapsedMs: 11.2, truncated: false, cut: false, notices: [], transaction: "none" };
+      const done: Outcome = { rows: 0, elapsedMs: 11.2, truncated: false, cut: false, notices: [], transaction: "none", hasColumns: false };
       if (!/^\s*select\b/i.test(sql)) {
         const { readOnly, production } = open.get(id)!;
         if (readOnly) fail("readOnly", "This connection is read only. Allow edits first.");
         if (production && !confirmed) fail("confirm", "This writes to production.");
         return { ...done, rows: 1, notices: ["The made-up data doesn’t change."] };
       }
-      const from = /\bfrom\s+(?:public\.)?"?(\w+)"?/i.exec(sql);
+      const from = /\bfrom\s+(?:(?:public|dbo)\.)?["[]?(\w+)["\]]?/i.exec(sql);
       const t = mockSchema.tables.find((x) => x.name === from?.[1]);
       if (!t) return fail("failed", `relation "${from?.[1] ?? ""}" does not exist`, from ? from.index + from[0].length - from[1].length + 1 : 1);
-      const rows = data[t.id].slice(0, Number(/\blimit\s+(\d+)/i.exec(sql)?.[1] ?? 1e4));
+      const rows = data[t.id].slice(0, Number(/\b(?:limit\s+|top\s*\()(\d+)/i.exec(sql)?.[1] ?? 1e4));
       on({ kind: "columns", data: t.columns.map<Column>((c) => ({ name: c.name, type: c.type, numeric: /int|numeric/.test(c.type), table: t.id, num: c.num })) });
       on({ kind: "rows", data: rows });
-      return { ...done, rows: rows.length };
+      return { ...done, rows: rows.length, hasColumns: true };
     },
     stop: async () => {},
     schema: async () => mockSchema,

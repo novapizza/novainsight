@@ -23,7 +23,7 @@ Values are in `src/index.css`. The user's data brings the colour, so these appea
 - Check: Doctor reading a database. Finding: one thing it noticed. Fix: what Doctor changes itself.
 - Unused: nobody read or wrote the key for 30 days. Never promise that memory "can be freed safely": only the user knows.
 - Keychain: the system's store for secrets, whatever each system calls it.
-- Run: send a statement to the database. Trail: the rows walked through, one card each. Follow: go from a value to the row it points at.
+- Run: send a statement to the database. On SQL Server, a batch: say "statement" to the user anyway. Trail: the rows walked through, one card each. Follow: go from a value to the row it points at.
 
 ## Edits
 

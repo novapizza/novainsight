@@ -2,7 +2,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use nova_engine::postgres::{Event, LookUp, Outcome, Postgres, Row, Schema, SqlError, Trouble};
+use nova_engine::sql::{Database, Event, LookUp, Outcome, Row, Schema, SqlError, Trouble};
 use tauri::State;
 use tauri::ipc::Channel;
 
@@ -13,10 +13,10 @@ type Result<T> = std::result::Result<T, String>;
 
 /// Open databases by the number the window knows them by.
 #[derive(Default)]
-pub struct Databases(Mutex<(u32, HashMap<u32, Arc<Postgres>>)>);
+pub struct Databases(Mutex<(u32, HashMap<u32, Arc<Database>>)>);
 
 impl Databases {
-    fn get(&self, id: u32) -> Result<Arc<Postgres>> {
+    fn get(&self, id: u32) -> Result<Arc<Database>> {
         self.0.lock().unwrap().1.get(&id).cloned().ok_or_else(|| "This connection is closed. Open it again.".into())
     }
 }
@@ -28,8 +28,8 @@ fn text(e: SqlError) -> String {
 #[tauri::command]
 pub async fn sql_open(url: String, read_only: bool, open: State<'_, Databases>, book: State<'_, Book>) -> Result<Connected> {
     let (url, production) = book.resolve(&url)?;
-    let db = Postgres::open(&url, production, read_only || production).await.map_err(text)?;
-    let name = db.name.clone();
+    let db = Database::open(&url, production, read_only || production).await.map_err(text)?;
+    let name = db.name().to_owned();
     let mut open = open.0.lock().unwrap();
     open.0 += 1;
     let id = open.0;

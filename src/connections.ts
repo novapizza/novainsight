@@ -39,7 +39,7 @@ function mock(): ConnectionsApi {
   return {
     list: async () => list,
     async save(e) {
-      if (!/^(rediss?|postgres(ql)?):\/\/./.test(e.address)) throw "Enter an address like redis://host:6379/0 or postgres://user@host/database";
+      if (!/^(rediss?|postgres(ql)?|sqlserver|mssql):\/\/./.test(e.address)) throw "Enter an address like redis://host:6379/0, postgres://user@host/database or sqlserver://user@host/database";
       const old = list.find((c) => c.id === e.id);
       const saved = { id: old?.id ?? String(Date.now()), name: e.name || hostOf(e.address), address: e.address.replace(/:[^:@/]*@/, "@"), env: e.env, hasPassword: e.password === null ? !!old?.hasPassword : e.password !== "" };
       list = old ? list.map((c) => (c === old ? saved : c)) : [...list, saved];
@@ -66,6 +66,9 @@ export function hostOf(address: string): string {
 
 /** Anything that isn't this computer counts as production until told otherwise. */
 export function guessEnv(address: string): Environment {
+  // Server=host\instance,port;Database=…
+  const server = /(?:^|;)\s*(?:server|data source)\s*=\s*(?:tcp:)?([^;,\\]*)/i.exec(address)?.[1].trim();
+  if (server) return ["localhost", "127.0.0.1", ".", "(local)"].includes(server.toLowerCase()) ? "Local" : "Production";
   try {
     return ["localhost", "127.0.0.1", "[::1]"].includes(new URL(address.trim()).hostname) ? "Local" : "Production";
   } catch {
@@ -73,6 +76,9 @@ export function guessEnv(address: string): Environment {
   }
 }
 
-export const engineOf = (address: string): Engine => (/^postgres(ql)?:/i.test(address.trim()) ? "postgres" : "redis");
+export const engineOf = (address: string): Engine => {
+  if (/^postgres(ql)?:/i.test(address.trim())) return "postgres";
+  return /^(sqlserver|mssql):|(^|;)\s*(server|data source)\s*=/i.test(address.trim()) ? "sqlserver" : "redis";
+};
 
 export const asConnection = (saved: Saved): Connection => ({ engine: engineOf(saved.address), name: saved.name, detail: `${saved.env}, ${hostOf(saved.address)}`, url: `saved:${saved.id}`, env: saved.env, saved });

@@ -18,7 +18,6 @@ use std::time::{Duration, Instant};
 use futures_util::{StreamExt, future, pin_mut};
 use native_tls::TlsConnector;
 use postgres_native_tls::MakeTlsConnector;
-use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tokio_postgres::config::{Host, SslMode};
 use tokio_postgres::error::ErrorPosition;
@@ -26,62 +25,10 @@ use tokio_postgres::types::{Format, IsNull, ToSql, Type, to_sql_checked};
 use tokio_postgres::{AsyncMessage, CancelToken, Client, Config, SimpleQueryMessage};
 use url::Url;
 
+use crate::sql::{BATCH, LONG, LOOK_UP_LIMIT, MAX_BYTES, MAX_ROWS, cut};
+pub use crate::sql::{Column, Event, Link, LookUp, Outcome, Row, Schema, SqlError, Table, TableColumn, Transaction, Trouble};
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
-/// Results stop here: nobody reads further, and the window has to hold them.
-const MAX_ROWS: usize = 10_000;
-const MAX_BYTES: usize = 32 * 1024 * 1024;
-/// Longer values are cut.
-const LONG: usize = 64 * 1024;
-const BATCH: usize = 500;
-const LOOK_UP_LIMIT: i64 = 50;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Transaction {
-    #[default]
-    None,
-    Open,
-    /// A statement in it failed. It can only be rolled back.
-    Failed,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Trouble {
-    #[default]
-    Failed,
-    ReadOnly,
-    /// It writes to production: ask the user, then run it with `confirmed`.
-    Confirm,
-    Stopped,
-}
-
-#[derive(Clone, Debug, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SqlError {
-    pub kind: Trouble,
-    pub message: String,
-    /// PostgreSQL's own detail and hint.
-    pub help: Option<String>,
-    /// Where in the statement, in characters from 1.
-    pub position: Option<u32>,
-    pub transaction: Transaction,
-    #[serde(skip)]
-    code: String,
-}
-
-impl std::fmt::Display for SqlError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl SqlError {
-    pub fn new(kind: Trouble, message: impl Into<String>) -> Self {
-        Self { kind, message: message.into(), ..Self::default() }
-    }
-}
-
 impl From<tokio_postgres::Error> for SqlError {
     fn from(e: tokio_postgres::Error) -> Self {
         let Some(db) = e.as_db_error() else {
@@ -110,92 +57,6 @@ impl From<tokio_postgres::Error> for SqlError {
 
 type Result<T> = std::result::Result<T, SqlError>;
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Column {
-    pub name: String,
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub numeric: bool,
-    /// The table and column it comes from, when it's not computed.
-    pub table: Option<u32>,
-    pub num: Option<i16>,
-}
-
-pub type Row = Vec<Option<String>>;
-
-/// What a running query sends as it goes.
-#[derive(Debug, Serialize)]
-#[serde(tag = "kind", content = "data", rename_all = "camelCase")]
-pub enum Event {
-    Columns(Vec<Column>),
-    Rows(Vec<Row>),
-}
-
-#[derive(Clone, Debug, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Outcome {
-    /// Rows returned or changed.
-    pub rows: u64,
-    pub elapsed_ms: f64,
-    /// There were more rows than are shown.
-    pub truncated: bool,
-    /// Some long values were cut.
-    pub cut: bool,
-    pub notices: Vec<String>,
-    pub transaction: Transaction,
-}
-
-#[derive(Clone, Debug, Default, Serialize)]
-pub struct Schema {
-    pub version: String,
-    pub tables: Vec<Table>,
-    pub links: Vec<Link>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct Table {
-    pub id: u32,
-    pub schema: String,
-    pub name: String,
-    /// `table`, `view` or `foreign`.
-    pub kind: &'static str,
-    /// PostgreSQL's estimate, none before the table's first analyze.
-    pub rows: Option<f64>,
-    pub columns: Vec<TableColumn>,
-    /// Numbers of the primary key's columns.
-    pub key: Vec<i16>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct TableColumn {
-    pub num: i16,
-    pub name: String,
-    #[serde(rename = "type")]
-    pub kind: String,
-}
-
-/// A foreign key.
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Link {
-    pub from: u32,
-    pub from_columns: Vec<i16>,
-    pub to: u32,
-    pub to_columns: Vec<i16>,
-    /// Finding the rows that point at one row is quick.
-    pub indexed: bool,
-}
-
-/// Rows of `table` where these columns have these values.
-#[derive(Clone, Debug, Deserialize)]
-pub struct LookUp {
-    pub table: u32,
-    pub columns: Vec<i16>,
-    pub values: Vec<String>,
-    pub limit: i64,
-}
-
 struct Session {
     client: Client,
     transaction: Transaction,
@@ -220,24 +81,33 @@ pub struct Postgres {
     schema: std::sync::Mutex<Arc<Schema>>,
 }
 
-/// Reads an address the way `psql` does. `require` and the default encrypt but
-/// don't check who answers; `verify-ca` and `verify-full` do.
+/// Reads an address the way `psql` does, with one difference: without an
+/// `sslmode`, a server that isn't this computer has to prove who it is. To
+/// encrypt without that, `sslmode=require` has to be asked for.
 pub(crate) fn config(address: &str) -> std::result::Result<(Config, bool), String> {
     let mut url = Url::parse(address).map_err(|e| e.to_string())?;
     let query: Vec<(String, String)> = url.query_pairs().into_owned().collect();
-    let mode = query.iter().find(|(k, _)| k == "sslmode").map_or("prefer", |(_, v)| v.as_str()).to_owned();
+    let mode = query.iter().find(|(k, _)| k == "sslmode").map(|(_, v)| v.clone());
     let rest: Vec<_> = query.iter().filter(|(k, _)| k != "sslmode").collect();
     url.set_query(None);
     if !rest.is_empty() {
         url.query_pairs_mut().extend_pairs(rest);
     }
     let mut c = Config::from_str(url.as_str()).map_err(|e| e.source().map_or_else(|| e.to_string(), ToString::to_string))?;
-    let (ssl, verify) = match mode.as_str() {
-        "disable" => (SslMode::Disable, false),
-        "allow" | "prefer" => (SslMode::Prefer, false),
-        "require" => (SslMode::Require, false),
-        "verify-ca" | "verify-full" => (SslMode::Require, true),
-        other => return Err(format!("unknown sslmode {other}")),
+    // Both can be given, and then the address is where it connects to.
+    let local = c.get_hostaddrs().iter().all(std::net::IpAddr::is_loopback)
+        && c.get_hosts().iter().all(|h| match h {
+            Host::Tcp(h) => is_local(h),
+            #[cfg(unix)]
+            Host::Unix(_) => true,
+        });
+    let (ssl, verify) = match mode.as_deref() {
+        None if local => (SslMode::Prefer, false),
+        None | Some("verify-ca" | "verify-full") => (SslMode::Require, true),
+        Some("disable") => (SslMode::Disable, false),
+        Some("allow" | "prefer") => (SslMode::Prefer, false),
+        Some("require") => (SslMode::Require, false),
+        Some(other) => return Err(format!("unknown sslmode {other}")),
     };
     c.ssl_mode(ssl).connect_timeout(CONNECT_TIMEOUT);
     if c.get_application_name().is_none() {
@@ -247,6 +117,10 @@ pub(crate) fn config(address: &str) -> std::result::Result<(Config, bool), Strin
         return Err("the host is missing".into());
     }
     Ok((c, verify))
+}
+
+fn is_local(host: &str) -> bool {
+    host == "localhost" || host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|a| a.is_loopback())
 }
 
 fn name_of(c: &Config) -> String {
@@ -288,7 +162,12 @@ impl Postgres {
         let tls = TlsConnector::builder().danger_accept_invalid_certs(!verify).danger_accept_invalid_hostnames(!verify).build().map_err(|e| SqlError::new(Trouble::Failed, e.to_string()))?;
         let tls = MakeTlsConnector::new(tls);
         let notices = Notices::default();
-        let client = connect(&config, &tls, notices.clone()).await?;
+        let client = connect(&config, &tls, notices.clone()).await.map_err(|mut e| {
+            if verify && e.code.is_empty() {
+                e.help = Some("If this server has no certificate your computer trusts, add ?sslmode=require to the address. The connection is then encrypted, but nobody checks that it’s the right server.".into());
+            }
+            e
+        })?;
         Ok(Self {
             name: name_of(&config),
             cancel: client.cancel_token().into(),
@@ -347,8 +226,15 @@ impl Postgres {
             return Err(SqlError::new(Trouble::ReadOnly, "This connection is read only, so every query already runs in a transaction of its own."));
         }
         let ask = self.production && !confirmed;
-        if inside && ask && !matches!(word.as_str(), "select" | "table" | "values" | "show" | "explain" | "commit" | "end" | "rollback" | "abort") {
+        let looks = matches!(word.as_str(), "select" | "table" | "values" | "show" | "explain" | "with");
+        if inside && ask && !looks && !matches!(word.as_str(), "commit" | "end" | "rollback" | "abort") {
             return Err(SqlError { transaction: s.transaction, ..SqlError::new(Trouble::Confirm, "This may write to production.") });
+        }
+        // Even a `select` can write, through a function. In a transaction it
+        // runs read only up to a savepoint, so nothing gets by unasked.
+        let trial = inside && ask && looks && s.transaction == Transaction::Open;
+        if trial {
+            s.client.batch_execute("savepoint nova_look; set local transaction_read_only = on").await?;
         }
         let guarded = !inside && !begins && (read_only || ask);
         if guarded {
@@ -363,6 +249,9 @@ impl Postgres {
             let _ = s.client.batch_execute("select 1").await;
         }
         let r = r.map(|(outcome, _)| outcome);
+        if trial {
+            s.client.batch_execute("rollback to savepoint nova_look; release savepoint nova_look").await?;
+        }
         if guarded {
             s.client.batch_execute(if r.is_ok() { "commit" } else { "rollback" }).await?;
         } else {
@@ -376,7 +265,7 @@ impl Postgres {
                 match e.code.as_str() {
                     // It writes, or it can't run inside a transaction at all, like VACUUM.
                     "25006" | "25001" if guarded && read_only => (e.kind, e.message, e.position) = (Trouble::ReadOnly, "This connection is read only. Allow edits first.".into(), None),
-                    "25006" | "25001" if guarded => (e.kind, e.message, e.position) = (Trouble::Confirm, "This writes to production.".into(), None),
+                    "25006" | "25001" if guarded || trial => (e.kind, e.message, e.position) = (Trouble::Confirm, "This writes to production.".into(), None),
                     "57014" if self.stopped.load(Ordering::Relaxed) => (e.kind, e.message) = (Trouble::Stopped, "Stopped.".into()),
                     _ => {}
                 }
@@ -444,6 +333,7 @@ impl Postgres {
         if out.truncated {
             out.rows = sent as u64;
         }
+        out.has_columns = !columns.is_empty();
         out.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         Ok((out, ended))
     }
@@ -580,13 +470,20 @@ fn quoted(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-fn cut(v: &str, any: &mut bool) -> String {
-    if v.len() <= LONG {
-        return v.into();
+/// What follows a block comment. They nest, and one that doesn't end hides everything.
+pub(crate) fn after_comment(s: &str) -> &str {
+    let (mut depth, mut i, b) = (0, 0, s.as_bytes());
+    while i < b.len() {
+        match b.get(i..i + 2) {
+            Some(b"/*") => (depth, i) = (depth + 1, i + 2),
+            Some(b"*/") => (depth, i) = (depth - 1, i + 2),
+            _ => i += 1,
+        }
+        if depth == 0 {
+            return &s[i..];
+        }
     }
-    *any = true;
-    let end = (0..=LONG).rev().find(|i| v.is_char_boundary(*i)).unwrap_or(0);
-    format!("{}…", &v[..end])
+    ""
 }
 
 /// The statement's first word, past comments and brackets, in lower case.
@@ -594,9 +491,9 @@ fn first_word(sql: &str) -> String {
     let mut s = sql.trim_start_matches(|c: char| c.is_whitespace() || c == '(');
     loop {
         s = if let Some(rest) = s.strip_prefix("--") {
-            rest.split_once('\n').map_or("", |(_, r)| r)
-        } else if let Some(rest) = s.strip_prefix("/*") {
-            rest.split_once("*/").map_or("", |(_, r)| r)
+            rest.split_once(['\n', '\r']).map_or("", |(_, r)| r)
+        } else if s.starts_with("/*") {
+            after_comment(s)
         } else {
             break;
         }
@@ -615,12 +512,17 @@ mod tests {
         assert_eq!((name_of(&c).as_str(), c.get_user(), c.get_password(), c.get_ssl_mode(), verify), ("db.example:5433/shop", Some("ada"), Some(b"p@ss".as_slice()), SslMode::Require, true));
         let (c, verify) = config("postgresql://ada@localhost").unwrap();
         assert_eq!((name_of(&c).as_str(), c.get_ssl_mode(), verify), ("localhost:5432/ada", SslMode::Prefer, false));
+        let how = |a: &str| config(a).map(|(c, verify)| (c.get_ssl_mode(), verify)).unwrap();
+        assert_eq!(how("postgres://db.example/shop"), (SslMode::Require, true), "checked unless told otherwise");
+        assert_eq!(how("postgres://localhost/shop?hostaddr=10.0.0.5"), (SslMode::Require, true));
+        assert_eq!(how("postgres://db.example/shop?sslmode=require"), (SslMode::Require, false));
+        assert_eq!(how("postgres://[::1]/shop"), (SslMode::Prefer, false));
         assert!(config("postgres://h/db?sslmode=maybe").is_err() && config("postgres://h/db?nonsense=1").is_err());
     }
 
     #[test]
     fn finds_the_first_word() {
-        for (sql, word) in [("SELECT 1", "select"), ("-- x\n /* y */ (Update t", "update"), ("", ""), ("-- only", "")] {
+        for (sql, word) in [("SELECT 1", "select"), ("-- x\n /* y */ (Update t", "update"), ("", ""), ("-- only", ""), ("/* /* */ begin */ delete", "delete"), ("-- begin\rdelete\nbegin", "delete"), ("/* begin", ""), ("/*/ begin */ drop", "drop")] {
             assert_eq!(first_word(sql), word, "{sql}");
         }
     }
