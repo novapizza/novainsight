@@ -62,6 +62,12 @@ export function mockSql(): SqlApi {
       on({ kind: "rows", data: rows });
       return { ...done, rows: rows.length, hasColumns: true };
     },
+    // A browser has no file dialog to ask with.
+    async export(_, sql, format, name) {
+      await wait(400);
+      const from = mockSchema.tables.find((t) => new RegExp("\\bfrom\\s+" + t.name, "i").test(sql));
+      return { path: name + "." + format.kind + ", made up, nothing was written", rows: from ? data[from.id].length : 0, elapsedMs: 400, transaction: "none" };
+    },
     stop: async () => {},
     schema: async () => mockSchema,
     async lookUp(_, l) {

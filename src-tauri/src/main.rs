@@ -19,6 +19,7 @@ const SERVICE: &str = "NovaInsight";
 
 fn main() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
@@ -58,6 +59,7 @@ fn main() {
             sql::sql_close,
             sql::sql_set_read_only,
             sql::sql_run,
+            sql::sql_export,
             sql::sql_stop,
             sql::sql_schema,
             sql::sql_look_up,

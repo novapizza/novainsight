@@ -272,3 +272,10 @@ export function tabbed(columns: Column[], rows: Row[], order: number[]): string 
   };
   return [columns.map((c) => c.name), ...order.map((r) => rows[r])].map((r) => r.map(cell).join("\t")).join("\n");
 }
+
+/** What to call a file with this result: the first table it comes from. */
+export function fileName(columns: Column[], schema: Schema | null): string {
+  const id = columns.find((c) => c.table !== null)?.table;
+  const name = schema?.tables.find((t) => t.id === id)?.name ?? "";
+  return name.replace(/[^\p{L}\p{N}_-]+/gu, "-").replace(/^-+|-+$/g, "").slice(0, 80) || "result";
+}

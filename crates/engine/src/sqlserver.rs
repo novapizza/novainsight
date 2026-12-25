@@ -30,7 +30,7 @@ use tokio::sync::Mutex;
 use url::Url;
 
 use crate::address::Way;
-use crate::sql::{BATCH, Column, Engine, Event, LONG, LOOK_UP_LIMIT, Link, LookUp, MAX_BYTES, MAX_COLUMNS, MAX_ROWS, MAX_TABLES, Outcome, Row, Runner, Schema, SqlError, Table, TableColumn, Transaction, Trouble, cut, size};
+use crate::sql::{BATCH, BATCH_BYTES, Column, Engine, Event, How, LONG, LOOK_UP_LIMIT, Link, LookUp, MAX_BYTES, MAX_COLUMNS, MAX_ROWS, MAX_TABLES, Outcome, Row, Runner, Schema, SqlError, Table, TableColumn, Transaction, Trouble, cut, only_reads_export, size};
 
 type Result<T> = std::result::Result<T, SqlError>;
 
@@ -171,6 +171,11 @@ pub(crate) fn from_connection_string(text: &str) -> Option<String> {
     Some(url.into())
 }
 
+/// The server cuts longer values, before they take our memory.
+fn shown_text() -> String {
+    format!("set textsize {}", LONG * 2 + 2)
+}
+
 async fn connect(t: &Target) -> Result<TdsClient> {
     let mut c = ClientContext::default();
     c.application_name = "NovaInsight".into();
@@ -201,7 +206,7 @@ async fn connect(t: &Target) -> Result<TdsClient> {
         e
     })?;
     // Long values stop just past where they would be cut.
-    fetch(&mut client, format!("set textsize {}", LONG * 2 + 2), &[], None).await?;
+    fetch(&mut client, shown_text(), &[], None).await?;
     Ok(client)
 }
 
@@ -225,7 +230,7 @@ async fn fetch(client: &mut TdsClient, sql: String, values: &[String], timeout: 
         match at {
             StatementResult::Rows => {
                 while let Some(r) = client.next_row().await? {
-                    rows.push(r.iter().map(|v| text(v).map(|v| cut(&v, &mut false))).collect());
+                    rows.push(r.iter().map(|v| text(v, LONG).map(|v| cut(&v, &mut false))).collect());
                 }
             }
             StatementResult::NoRows { .. } => {}
@@ -263,8 +268,8 @@ impl Engine for SqlServer {
         &self.runner
     }
 
-    async fn attempt(&self, sql: &str, confirmed: bool, on: impl FnMut(Event) + Send) -> Result<Outcome> {
-        self.attempt(sql, confirmed, on).await
+    async fn attempt(&self, sql: &str, how: How, on: impl FnMut(Event) + Send) -> Result<Outcome> {
+        self.attempt(sql, how, on).await
     }
 
     async fn cancel(&self) {
@@ -319,10 +324,10 @@ impl SqlServer {
     /// Runs one batch. Rows arrive through `on` while it runs. When it returns
     /// several results, each starts with its own columns.
     pub async fn run(&self, sql: &str, confirmed: bool, limit: Duration, on: impl FnMut(Event) + Send) -> Result<Outcome> {
-        crate::sql::run(self, sql, confirmed, limit, on).await
+        crate::sql::run(self, sql, if confirmed { How::Confirmed } else { How::Show }, limit, on).await
     }
 
-    async fn attempt(&self, sql: &str, confirmed: bool, on: impl FnMut(Event) + Send) -> Result<Outcome> {
+    async fn attempt(&self, sql: &str, how: How, on: impl FnMut(Event) + Send) -> Result<Outcome> {
         let s = &mut *self.main.lock().await;
         if s.client.as_ref().is_none_or(TdsClient::is_connection_dead) {
             let lost = s.transaction != Transaction::None;
@@ -336,34 +341,44 @@ impl SqlServer {
         let words = words(sql);
         let reads = words.as_deref().is_some_and(only_reads);
         let read_only = self.read_only.load(Ordering::Relaxed);
+        let export = how == How::Export;
+        if export && !reads {
+            return Err(SqlError { transaction: s.transaction, ..only_reads_export() });
+        }
         if read_only && !reads {
             return Err(SqlError { help: Some("SQL Server can’t refuse writes by itself, so only plain SELECT statements run here.".into()), ..SqlError::new(Trouble::ReadOnly, "This connection is read only. Allow edits first.") });
         }
-        if self.production && !confirmed && !reads && !words.as_deref().is_some_and(only_transaction) {
+        if self.production && how == How::Show && !reads && !words.as_deref().is_some_and(only_transaction) {
             return Err(SqlError { transaction: s.transaction, ..SqlError::new(Trouble::Confirm, "This may write to production.") });
         }
         let cancel = Arc::new(CancelHandle::new());
         *self.cancel.lock().unwrap() = Some(cancel.clone());
-        let sources = if reads { self.sources(client, sql).await } else { Vec::new() };
+        let sources = if reads && !export { self.sources(client, sql).await } else { Vec::new() };
         // Also on production, for what wasn't confirmed: should a write look like
         // a read to this file, it's undone.
         let undo = match s.transaction {
-            _ if !reads || !(read_only || self.production && !confirmed) => None,
+            _ if !reads || !(read_only || export || self.production && how == How::Show) => None,
             Transaction::None => Some(("begin tran", "if @@trancount > 0 rollback")),
             // What the user wrote before stays.
             Transaction::Open => Some(("save tran novainsight", "if xact_state() = 1 rollback tran novainsight")),
             Transaction::Failed => None,
         };
+        if export {
+            fetch(client, "set textsize -1".into(), &[], None).await?;
+        }
         if let Some((begin, _)) = undo {
             fetch(client, begin.into(), &[], None).await?;
         }
         let r = match self.runner.go_on() {
-            Ok(()) => self.stream(client, sql, reads, &sources, &cancel, on).await,
+            Ok(()) => self.stream(client, sql, reads, export, &sources, &cancel, on).await,
             Err(_) => Err(Error::OperationCancelledError("stopped".into())),
         };
         *self.cancel.lock().unwrap() = None;
         if let Some((_, end)) = undo.filter(|_| !client.is_connection_dead()) {
             fetch(client, end.into(), &[], None).await?;
+        }
+        if export && !client.is_connection_dead() {
+            fetch(client, shown_text(), &[], None).await?;
         }
         if !client.is_connection_dead() {
             let state = fetch(client, "select @@trancount, xact_state()".into(), &[], None).await.unwrap_or_default();
@@ -382,7 +397,8 @@ impl SqlServer {
         }
     }
 
-    async fn stream(&self, client: &mut TdsClient, sql: &str, may_end: bool, sources: &[Source], cancel: &CancelHandle, mut on: impl FnMut(Event) + Send) -> std::result::Result<Outcome, Error> {
+    #[expect(clippy::too_many_arguments)]
+    async fn stream(&self, client: &mut TdsClient, sql: &str, may_end: bool, all: bool, sources: &[Source], cancel: &CancelHandle, mut on: impl FnMut(Event) + Send) -> std::result::Result<Outcome, Error> {
         let started = Instant::now();
         // MERGE is the one statement that insists on its semicolon.
         let sql = if sql.to_lowercase().contains("merge") { format!("{sql}\n;") } else { sql.to_owned() };
@@ -408,7 +424,7 @@ impl SqlServer {
                         if out.truncated {
                             continue;
                         }
-                        if out.rows as usize >= MAX_ROWS || bytes >= MAX_BYTES {
+                        if !all && (out.rows as usize >= MAX_ROWS || bytes >= MAX_BYTES) {
                             out.truncated = true;
                             if may_end {
                                 on(Event::Rows(std::mem::take(&mut batch)));
@@ -417,12 +433,15 @@ impl SqlServer {
                             }
                             continue;
                         }
-                        let row: Row = r.iter().map(|v| text(v).map(|v| cut(&v, &mut out.cut))).collect();
+                        let row: Row = r.iter().map(|v| if all { text(v, usize::MAX) } else { text(v, LONG).map(|v| cut(&v, &mut out.cut)) }).collect();
                         bytes += size(&row);
                         out.rows += 1;
                         batch.push(row);
                         // The first rows go out right away.
-                        if batch.len() >= if out.rows <= 50 { 50 } else { BATCH } {
+                        if batch.len() >= if out.rows <= 50 { 50 } else { BATCH } || all && bytes >= BATCH_BYTES {
+                            if all {
+                                bytes = 0;
+                            }
                             on(Event::Rows(std::mem::take(&mut batch)));
                         }
                     }
@@ -783,7 +802,8 @@ fn money(units: i64) -> String {
 }
 
 /// A value the way SQL Server writes it, with the year first in dates.
-fn text(v: &ColumnValues) -> Option<String> {
+/// As SQL Server Management Studio shows it. Of binary data, at most `most` bytes.
+fn text(v: &ColumnValues, most: usize) -> Option<String> {
     use ColumnValues as V;
     let utf16 = |b: &[u8]| {
         let units: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
@@ -818,8 +838,7 @@ fn text(v: &ColumnValues) -> Option<String> {
         V::Bytes(b) => {
             use std::fmt::Write;
             let mut s = String::from("0x");
-            // Two characters a byte, and anything longer is cut anyway.
-            for b in &b[..b.len().min(LONG)] {
+            for b in &b[..b.len().min(most)] {
                 let _ = write!(s, "{b:02X}");
             }
             s

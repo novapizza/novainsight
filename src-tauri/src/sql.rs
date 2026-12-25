@@ -1,10 +1,14 @@
 //! The commands behind the Query screen. The rules live in the engine.
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use nova_engine::export::{Exported, Format, export};
 use nova_engine::sql::{Database, Event, LookUp, Outcome, Row, Schema, SqlError, Trouble};
-use tauri::State;
+use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
+use tauri::{State, WebviewWindow};
+use tauri_plugin_dialog::DialogExt;
 
 use crate::connections::Book;
 use crate::keys::Connected;
@@ -57,6 +61,44 @@ pub async fn sql_set_read_only(id: u32, on: bool, open: State<'_, Databases>) ->
 pub async fn sql_run(id: u32, sql: String, confirmed: bool, on_event: Channel<Event>, open: State<'_, Databases>, settings: State<'_, Kept>) -> std::result::Result<Outcome, SqlError> {
     let db = open.get(id).map_err(|m| SqlError::new(Trouble::Failed, m))?;
     db.run(&sql, confirmed, settings.query_limit(), move |e| drop(on_event.send(e))).await
+}
+
+#[derive(Deserialize)]
+pub struct Wanted {
+    sql: String,
+    format: Format,
+    /// The file's, without its ending.
+    name: String,
+}
+
+#[derive(Serialize)]
+pub struct Saved {
+    path: String,
+    #[serde(flatten)]
+    done: Exported,
+}
+
+/// Asks where to, then writes everything the query returns there. The window
+/// can suggest a name, but only the user picks the file. None when they don't.
+#[tauri::command]
+pub async fn sql_export(id: u32, wanted: Wanted, on_rows: Channel<u64>, window: WebviewWindow, open: State<'_, Databases>, settings: State<'_, Kept>) -> std::result::Result<Option<Saved>, SqlError> {
+    let Wanted { sql, format, name } = wanted;
+    let failed = |m: String| SqlError::new(Trouble::Failed, m);
+    let db = open.get(id).map_err(failed)?;
+    let (kind, end) = if format == Format::Json { ("JSON", "json") } else { ("CSV", "csv") };
+    let ask = window.dialog().file().set_parent(&window).add_filter(kind, &[end]).set_file_name(format!("{name}.{end}"));
+    let picked = tauri::async_runtime::spawn_blocking(move || ask.blocking_save_file()).await.map_err(|e| failed(e.to_string()))?;
+    let Some(path) = picked else { return Ok(None) };
+    let path = path.into_path().map_err(|e| failed(e.to_string()))?;
+    let mut told = Instant::now();
+    let done = export(&db, &sql, settings.query_limit(), &path, format, move |n| {
+        if told.elapsed() > Duration::from_millis(100) {
+            told = Instant::now();
+            let _ = on_rows.send(n);
+        }
+    })
+    .await?;
+    Ok(Some(Saved { path: path.display().to_string(), done }))
 }
 
 #[tauri::command]

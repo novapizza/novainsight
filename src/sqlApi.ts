@@ -74,12 +74,24 @@ export interface LookUp {
 
 export type Event = { kind: "columns"; data: Column[] } | { kind: "rows"; data: Row[] };
 
+export type Format = { kind: "csv"; /** Text can't become a formula. */ safe: boolean } | { kind: "json" };
+
+export interface Exported {
+  path: string;
+  rows: number;
+  elapsedMs: number;
+  transaction: Transaction;
+}
+
 export interface SqlApi {
   open(url: string, readOnly: boolean): Promise<Server>;
   close(id: number): Promise<void>;
   setReadOnly(id: number, on: boolean): Promise<void>;
   /** Rejects with a SqlError. */
   run(id: number, sql: string, confirmed: boolean, on: (e: Event) => void): Promise<Outcome>;
+  /** Asks for a file and puts everything the query returns in it. null when
+   *  the user doesn't pick one. Rejects with a SqlError. */
+  export(id: number, sql: string, format: Format, name: string, onRows: (rows: number) => void): Promise<Exported | null>;
   stop(id: number): Promise<void>;
   schema(id: number): Promise<Schema>;
   /** Whole rows, in the order of the table's columns. */
@@ -96,6 +108,11 @@ const engine: SqlApi = {
     const onEvent = new Channel<Event>();
     onEvent.onmessage = on;
     return invoke("sql_run", { id, sql, confirmed, onEvent });
+  },
+  export(id, sql, format, name, on) {
+    const onRows = new Channel<number>();
+    onRows.onmessage = on;
+    return invoke("sql_export", { id, wanted: { sql, format, name }, onRows });
   },
   stop: (id) => invoke("sql_stop", { id }),
   schema: (id) => invoke("sql_schema", { id }),
