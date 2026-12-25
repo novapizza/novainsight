@@ -9,7 +9,7 @@ export type Finding =
   | { kind: "fragmented"; ratio: number; used: number }
   | { kind: "neverExpires"; path: string[]; passing: boolean; keys: number; bytes: number; never: number; stale: number; staleBytes: number; idle: number[] }
   | { kind: "bigKey"; key: string; type: string; bytes: number; length: number }
-  | { kind: "slow"; commands: { command: string; example: string; count: number; maxMs: number }[] }
+  | { kind: "slow"; commands: { command: string; argument: string | null; count: number; maxMs: number }[] }
   | { kind: "hot"; keys: { key: string; uses: number }[] };
 
 export interface Checkup {
@@ -89,7 +89,7 @@ function mock(): DoctorApi {
     { kind: "neverExpires", path: ["cart", "abandoned"], passing: false, keys: 96_000, bytes: 260e6, never: 96_000, stale: 71_000, staleBytes: 192e6, idle: [900, 4100, 20_000, 71_000] },
     { kind: "neverExpires", path: ["cache", "image-meta"], passing: true, keys: 610_000, bytes: 440e6, never: 610_000, stale: 0, staleBytes: 0, idle: [55_000, 122_000, 433_000, 0] },
     { kind: "bigKey", key: "orders:stream", type: "stream", bytes: 360e6, length: 1_900_000 },
-    { kind: "slow", commands: [{ command: "KEYS", example: "KEYS session:*", count: 96, maxMs: 412 }, { command: "HGETALL", example: "HGETALL config:all", count: 4, maxMs: 28 }] },
+    { kind: "slow", commands: [{ command: "KEYS", argument: "session:*", count: 96, maxMs: 412 }, { command: "HGETALL", argument: "config:all", count: 4, maxMs: 28 }] },
     { kind: "hot", keys: [{ key: "product:stock:hanoi:2041", uses: 214 }, { key: "product:stock:hanoi:2077", uses: 120 }] },
   ];
   return {
@@ -139,6 +139,17 @@ const SPLIT: Record<string, string> = {
   json: "Split it into one key per part you read on its own.",
 };
 
+/** A value as redis-cli reads it. Key names can hold anything, line breaks too,
+ *  and these commands are made to be pasted. */
+export function quote(value: string): string {
+  if (/^[\w:.,@/+*-]+$/.test(value)) return value;
+  const hex = (c: string) => [...new TextEncoder().encode(c)].map((b) => `\\x${b.toString(16).padStart(2, "0")}`).join("");
+  return `"${value.replace(/["\\]/g, "\\$&").replace(/[$`\p{C}\p{Zl}\p{Zp}]/gu, hex)}"`;
+}
+/** The same for a search, where these characters would match anything. */
+const pattern = (path: string[]) => quote(`${path.join(":").replace(/[*?[\]\\]/g, "\\$&")}*`);
+const call = (c: { command: string; argument: string | null }) => (c.argument === null ? c.command : `${c.command} ${quote(c.argument)}`);
+
 export const pathText = (path: string[]) => `${path.join(":")}:*`;
 
 /** What the fix for this finding does: expire all of its keys, or only unused ones. */
@@ -179,22 +190,22 @@ export function words(f: Finding): Words {
           ? `${count(f.never)} keys here have no expiry, but their name says they’re made to be thrown away. ${f.stale > 0 ? `${share} haven’t been used for 30 days.` : "Without an expiry they only pile up."}`
           : `${count(f.never)} keys here have no expiry, and ${share} haven’t been used for 30 days.`,
         bars: f.idle.some((n) => n > 0) ? bars("Last time these keys were used", ["Within 1 hour", "Within 1 day", "Within 30 days", "Longer ago"].map((l, i) => [l, f.idle[i], count(f.idle[i])])) : null,
-        commands: `SCAN 0 MATCH ${f.path.join(":")}* COUNT 500\n${f.passing ? "" : "OBJECT IDLETIME <key>\n"}PEXPIREAT <key> <time> NX`,
+        commands: `SCAN 0 MATCH ${pattern(f.path)} COUNT 500\n${f.passing ? "" : "OBJECT IDLETIME <key>\n"}PEXPIREAT <key> <time> NX`,
         advice: "",
       };
     }
     case "bigKey":
-      return { ...none, title: `One big ${KINDS[f.type] ?? f.type}`, target: f.key, cost: bytes(f.bytes), why: `${f.length > 0 && f.type !== "string" ? `It has ${count(f.length)} ${f.type === "stream" ? "entries" : "items"}. ` : ""}Redis serves nobody else while a command reads or deletes all of it.`, commands: f.type === "stream" ? `XINFO STREAM ${f.key}\nXADD ${f.key} MAXLEN ~ <entries> * …` : `MEMORY USAGE ${f.key}`, advice: SPLIT[f.type] ?? "Split it over several keys, for example by month or by the first letters of an id. Read it in parts until then." };
+      return { ...none, title: `One big ${KINDS[f.type] ?? f.type}`, target: f.key, cost: bytes(f.bytes), why: `${f.length > 0 && f.type !== "string" ? `It has ${count(f.length)} ${f.type === "stream" ? "entries" : "items"}. ` : ""}Redis serves nobody else while a command reads or deletes all of it.`, commands: f.type === "stream" ? `XINFO STREAM ${quote(f.key)}\nXADD ${quote(f.key)} MAXLEN ~ <entries> * …` : `MEMORY USAGE ${quote(f.key)}`, advice: SPLIT[f.type] ?? "Split it over several keys, for example by month or by the first letters of an id. Read it in parts until then." };
     case "slow": {
       const worst = f.commands[0];
       return {
         ...none,
         title: "Slow commands hold everyone up",
-        target: worst.example,
+        target: call(worst),
         cost: `${count(worst.maxMs)} ms`,
         why: "Redis runs one command at a time, so every other client waits for these. They’re from the slow log of the last 24 hours, which keeps only the newest ones.",
         bars: bars("Slowest call of each", f.commands.map((c) => [`${c.command}, ${count(c.count)}×`, c.maxMs, `${count(c.maxMs)} ms`])),
-        commands: f.commands.map((c) => c.example).join("\n"),
+        commands: f.commands.map(call).join("\n"),
         advice: f.commands.map((c) => SLOW[c.command]).filter(Boolean).join(" ") || "Find where your code runs these, and ask for less at once.",
       };
     }
