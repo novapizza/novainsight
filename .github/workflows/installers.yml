@@ -1,0 +1,82 @@
+# Tests and builds the installers on Windows, macOS and Linux. Started by hand,
+# or by pushing a version tag. The files are attached to the run, unsigned:
+# nothing is published.
+name: Installers
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: installers-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Windows, os: windows-latest }
+          - { name: macOS, os: macos-15, targets: 'aarch64-apple-darwin,x86_64-apple-darwin', args: '--target universal-apple-darwin' }
+          # The oldest supported Ubuntu: a program built here also runs on newer systems.
+          - { name: Linux, os: ubuntu-22.04 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: System libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libayatana-appindicator3-dev libgtk-3-dev librsvg2-dev libssl-dev libwebkit2gtk-4.1-dev patchelf rpm xdg-utils
+
+      - uses: dtolnay/rust-toolchain@da2b554c362a8fbda0a607a8a294b84449b1f5a4 # 1.97.1
+        with:
+          targets: ${{ matrix.targets }}
+          components: clippy
+
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # The tests that need the database servers are run by hand: npm run test:db
+      - run: cargo test --workspace --locked
+
+      - run: npm run installer -- ${{ matrix.args }}
+
+      - name: Open the app on macOS
+        if: runner.os == 'macOS'
+        run: |
+          app=target/universal-apple-darwin/release/bundle/macos/NovaInsight.app
+          codesign --verify --strict "$app"
+          lipo -archs "$app/Contents/MacOS/novainsight"
+          "$app/Contents/MacOS/novainsight" & pid=$!
+          sleep 15
+          kill -0 $pid
+          screencapture -x macos.png || true
+          kill $pid
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: NovaInsight-${{ matrix.name }}
+          if-no-files-found: error
+          path: |
+            target/**/release/bundle/nsis/*.exe
+            target/**/release/bundle/dmg/*.dmg
+            target/**/release/bundle/deb/*.deb
+            target/**/release/bundle/rpm/*.rpm
+            target/**/release/bundle/appimage/*.AppImage
+            macos.png
