@@ -22,3 +22,7 @@ postgres-native-tls = "0.5.3"
 native-tls = "0.2.18"
 futures-util = "0.3.34"
 mssql-tds = "0.5.0"
+memory-stats = "1.2.0"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }

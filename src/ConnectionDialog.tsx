@@ -1,13 +1,7 @@
 import { useEffect, useState } from "react";
-import type { Engine, Environment } from "./api";
-import { connectionsApi as api, engineOf, guessEnv, type Saved } from "./connections";
+import type { Environment } from "./api";
+import { connectionsApi as api, engineOf, guessEnv, safety, type Saved } from "./connections";
 import { Confirm, DANGER_BUTTON, FIELD, Segments } from "./parts";
-
-const HINTS: Record<Engine, string> = {
-  redis: "Use rediss:// for TLS.",
-  postgres: "Encrypted and checked, unless it’s this computer. Add ?sslmode=require to skip the check.",
-  sqlserver: "Encrypted and checked. Add ?trustServerCertificate=true to skip the check. Without a user, it signs in with Windows.",
-};
 
 const RULES: Record<Environment, string> = {
   Local: "Writes happen as soon as you ask for them.",
@@ -66,7 +60,7 @@ export function ConnectionDialog({ old, onSaved, onDeleted, onCancel }: Props) {
       <label className="flex flex-col gap-1.5">
         Address
         <input value={address} onChange={(e) => setAddress(e.target.value)} placeholder="redis://, postgres://, sqlserver:// or Server=…" spellCheck={false} autoComplete="off" className={`${FIELD} h-8 font-mono`} />
-        <span className="text-[10px] font-normal">{address.trim() && HINTS[engineOf(address)]} A password in the address goes to your keychain too.</span>
+        <span className="text-[10px] font-normal">{address.trim() && <span className={safety(address).weak ? "text-warning-text" : ""}>{safety(address).text}</span>} A password in the address goes to your keychain too.</span>
       </label>
       <label className="flex flex-col gap-1.5">
         Password

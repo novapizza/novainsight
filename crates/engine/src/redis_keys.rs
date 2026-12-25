@@ -156,7 +156,7 @@ enum Act<'a> {
 
 impl Server {
     pub async fn open(url: &str, read_only: bool) -> Result<Self> {
-        let client = Client::open(url).map_err(|_| KeyError::Address)?;
+        let client = crate::tls::redis(url)?;
         let info = client.get_connection_info();
         let name = format!("{}/{}", info.addr(), info.redis_settings().db());
         let server = Self { client, name, read_only: read_only.into(), con: Mutex::default() };

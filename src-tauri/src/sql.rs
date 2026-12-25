@@ -8,6 +8,7 @@ use tauri::ipc::Channel;
 
 use crate::connections::Book;
 use crate::keys::Connected;
+use crate::settings::Kept;
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -42,7 +43,7 @@ pub async fn sql_open(url: String, read_only: bool, open: State<'_, Databases>, 
 pub async fn sql_close(id: u32, open: State<'_, Databases>) -> Result<()> {
     let db = open.0.lock().unwrap().1.remove(&id);
     if let Some(db) = db {
-        let _ = db.stop().await;
+        db.stop();
     }
     Ok(())
 }
@@ -53,14 +54,15 @@ pub async fn sql_set_read_only(id: u32, on: bool, open: State<'_, Databases>) ->
 }
 
 #[tauri::command]
-pub async fn sql_run(id: u32, sql: String, confirmed: bool, on_event: Channel<Event>, open: State<'_, Databases>) -> std::result::Result<Outcome, SqlError> {
+pub async fn sql_run(id: u32, sql: String, confirmed: bool, on_event: Channel<Event>, open: State<'_, Databases>, settings: State<'_, Kept>) -> std::result::Result<Outcome, SqlError> {
     let db = open.get(id).map_err(|m| SqlError::new(Trouble::Failed, m))?;
-    db.run(&sql, confirmed, move |e| drop(on_event.send(e))).await
+    db.run(&sql, confirmed, settings.query_limit(), move |e| drop(on_event.send(e))).await
 }
 
 #[tauri::command]
 pub async fn sql_stop(id: u32, open: State<'_, Databases>) -> Result<()> {
-    open.get(id)?.stop().await.map_err(text)
+    open.get(id)?.stop();
+    Ok(())
 }
 
 #[tauri::command]

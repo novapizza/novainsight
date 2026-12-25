@@ -5,10 +5,11 @@ use std::time::Duration;
 use nova_engine::postgres::{Event, LookUp, Outcome, Postgres, Row, SqlError, Transaction, Trouble};
 
 const URL: &str = "postgres://nova:nova-dev@127.0.0.1:15432/shop";
+const LIMIT: Duration = Duration::from_secs(60);
 
 async fn run(db: &Postgres, sql: &str) -> Result<(Outcome, Vec<Row>), SqlError> {
     let mut rows = Vec::new();
-    let o = db.run(sql, false, |e| if let Event::Rows(r) = e { rows.extend(r) }).await?;
+    let o = db.run(sql, false, LIMIT, |e| if let Event::Rows(r) = e { rows.extend(r) }).await?;
     Ok((o, rows))
 }
 
@@ -23,7 +24,7 @@ async fn shows_values_as_postgres_writes_them() {
     let mut columns = Vec::new();
     let mut rows: Vec<Row> = Vec::new();
     let sql = "select o.id, o.total, null::text as nothing, array[1,2] as list, '{\"a\": 1}'::jsonb as j, 'NaN'::numeric as n, o.customer_id + 1 as sum from orders o where id = 90412";
-    db.run(sql, false, |e| match e {
+    db.run(sql, false, LIMIT, |e| match e {
         Event::Columns(c) => columns = c,
         Event::Rows(r) => rows.extend(r),
     })
@@ -96,7 +97,7 @@ async fn read_only_cannot_be_talked_around() {
     assert_eq!(run(&db, "insert into t_ro.t values (3)").await.unwrap_err().kind, Trouble::Confirm);
     assert_eq!(run(&db, "select t_ro.sneak()").await.unwrap_err().kind, Trouble::Confirm);
     assert_eq!(first(&run(&db, "select count(*) from t_ro.t").await.unwrap().1), "0");
-    assert_eq!(db.run("insert into t_ro.t values (3), (4)", true, |_| {}).await.unwrap().rows, 2);
+    assert_eq!(db.run("insert into t_ro.t values (3), (4)", true, LIMIT, |_| {}).await.unwrap().rows, 2);
     // Locking has to wait for an open transaction.
     assert_eq!(run(&db, "begin").await.unwrap().0.transaction, Transaction::Open);
     assert_eq!(run(&db, "delete from t_ro.t").await.unwrap_err().kind, Trouble::Confirm);
@@ -110,7 +111,7 @@ async fn read_only_cannot_be_talked_around() {
     assert_eq!(first(&run(&db, "select count(*) from t_ro.t").await.unwrap().1), "2");
     assert!(db.set_read_only(true).await.is_err());
     // Confirmed, the transaction can still write.
-    assert_eq!(db.run("delete from t_ro.t", true, |_| {}).await.unwrap().rows, 2);
+    assert_eq!(db.run("delete from t_ro.t", true, LIMIT, |_| {}).await.unwrap().rows, 2);
     assert_eq!(run(&db, "rollback").await.unwrap().0.transaction, Transaction::None);
     assert_eq!(run(&db, "/* /* */ begin */ delete from t_ro.t").await.unwrap_err().kind, Trouble::Confirm);
     db.set_read_only(true).await.unwrap();
@@ -132,10 +133,10 @@ async fn keeps_track_of_transactions_and_stops() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     // Looking things up doesn't wait for the running query.
     assert!(!db.schema().await.unwrap().tables.is_empty());
-    db.stop().await.unwrap();
+    db.stop();
     assert_eq!(slow.await.unwrap().unwrap_err().kind, Trouble::Stopped);
     // Stopping when nothing runs harms nothing.
-    db.stop().await.unwrap();
+    db.stop();
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(first(&run(&db, "select 5").await.unwrap().1), "5");
 
@@ -178,5 +179,5 @@ async fn says_why_it_cannot_connect() {
     let message = async |url: &str| Postgres::open(url, false, true).await.err().unwrap().message;
     assert!(message("postgres://nova:wrong@127.0.0.1:15432/shop").await.contains("password authentication failed"));
     assert!(message("postgres://nova:nova-dev@127.0.0.1:15432/nope").await.contains("does not exist"));
-    assert!(message("postgres://nova:nova-dev@127.0.0.1:15432/shop?sslmode=require").await.contains("TLS"));
+    assert!(message("postgres://nova:nova-dev@127.0.0.1:15432/shop?sslmode=verify-full").await.contains("TLS"));
 }

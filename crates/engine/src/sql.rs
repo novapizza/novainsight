@@ -2,8 +2,12 @@
 //! errors, and one type that is any of them.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::{Mutex, Notify};
+use tokio::time::{sleep, timeout};
 
 use crate::postgres::Postgres;
 use crate::sqlserver::SqlServer;
@@ -15,6 +19,17 @@ pub(crate) const MAX_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const LONG: usize = 64 * 1024;
 pub(crate) const BATCH: usize = 500;
 pub(crate) const LOOK_UP_LIMIT: i64 = 50;
+/// What a cell takes besides its text. Counted, or a table with a thousand
+/// empty columns would look small.
+const CELL: usize = 24;
+/// A database can have more tables than anyone can use from a list.
+pub(crate) const MAX_TABLES: usize = 20_000;
+pub(crate) const MAX_COLUMNS: usize = 200_000;
+/// How long the server gets to stop a query before its connection is closed.
+const GRACE: Duration = Duration::from_secs(10);
+/// A query may make the app grow by this much. Results stop far below it, but
+/// the drivers read a whole row, however big, before we see it.
+const MAX_GROWTH: usize = 256 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -35,6 +50,10 @@ pub enum Trouble {
     /// It writes to production: ask the user, then run it with `confirmed`.
     Confirm,
     Stopped,
+    /// It ran into the time limit.
+    TimedOut,
+    /// It took too much memory.
+    TooBig,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -106,6 +125,8 @@ pub struct Schema {
     pub version: String,
     pub tables: Vec<Table>,
     pub links: Vec<Link>,
+    /// There are more tables or columns than these.
+    pub more: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -186,12 +207,13 @@ impl Database {
         either!(self, db => db.set_read_only(on).await)
     }
 
-    pub async fn stop(&self) -> Result<()> {
-        either!(self, db => db.stop().await)
+    /// Stops the running query, if there is one.
+    pub fn stop(&self) {
+        either!(self, db => db.stop());
     }
 
-    pub async fn run(&self, sql: &str, confirmed: bool, on: impl FnMut(Event) + Send) -> Result<Outcome> {
-        either!(self, db => db.run(sql, confirmed, on).await)
+    pub async fn run(&self, sql: &str, confirmed: bool, limit: Duration, on: impl FnMut(Event) + Send) -> Result<Outcome> {
+        either!(self, db => db.run(sql, confirmed, limit, on).await)
     }
 
     pub async fn schema(&self) -> Result<Arc<Schema>> {
@@ -207,6 +229,102 @@ impl Database {
     }
 }
 
+/// What [`run`] needs from a database.
+pub(crate) trait Engine {
+    fn runner(&self) -> &Runner;
+    async fn attempt(&self, sql: &str, confirmed: bool, on: impl FnMut(Event) + Send) -> Result<Outcome>;
+    /// Asks the server to stop what `attempt` runs.
+    async fn cancel(&self);
+    /// Makes sure a cancel that's still on its way can't hit the next query.
+    async fn settle(&self);
+    /// Closes the connection. The next query opens a new one.
+    async fn abandon(&self);
+}
+
+#[derive(Default)]
+pub(crate) struct Runner {
+    /// Held while something runs.
+    turn: Mutex<()>,
+    asked: AtomicBool,
+    wake: Notify,
+}
+
+impl Runner {
+    pub fn stop(&self) {
+        self.asked.store(true, Ordering::Relaxed);
+        self.wake.notify_waiters();
+    }
+
+    /// To ask right before something goes to the server.
+    pub fn go_on(&self) -> Result<()> {
+        if self.asked.load(Ordering::Relaxed) { Err(SqlError::new(Trouble::Stopped, "Stopped.")) } else { Ok(()) }
+    }
+}
+
+/// Runs a query until it's done, the user stops it, or it hits a limit. It ends
+/// then, whatever the server does.
+pub(crate) async fn run<E: Engine>(db: &E, sql: &str, confirmed: bool, limit: Duration, on: impl FnMut(Event) + Send) -> Result<Outcome> {
+    let runner = db.runner();
+    let _turn = runner.turn.lock().await;
+    runner.asked.store(false, Ordering::Relaxed);
+    let mut wake = std::pin::pin!(runner.wake.notified());
+    wake.as_mut().enable();
+    let before = memory();
+    let grown = async {
+        while memory() < before + MAX_GROWTH {
+            sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let mut work = Box::pin(db.attempt(sql, confirmed, on));
+    let why = tokio::select! {
+        r = &mut work => return r,
+        () = wake => Trouble::Stopped,
+        () = sleep(limit) => Trouble::TimedOut,
+        () = grown => Trouble::TooBig,
+    };
+    runner.asked.store(true, Ordering::Relaxed);
+    let message = match why {
+        Trouble::TimedOut => "Stopped at the time limit.",
+        Trouble::TooBig => "Stopped, because this took too much memory. Select fewer or shorter values.",
+        _ => "Stopped.",
+    };
+    // With the memory full there's no time to be polite.
+    if why != Trouble::TooBig {
+        // Again and again: the first can come before the query does.
+        let nag = async {
+            loop {
+                let _ = timeout(GRACE / 2, db.cancel()).await;
+                sleep(Duration::from_secs(1)).await;
+            }
+        };
+        let ended = tokio::select! {
+            r = &mut work => Some(r),
+            () = nag => None,
+            () = sleep(GRACE) => None,
+        };
+        if let Some(r) = ended {
+            drop(work);
+            let _ = timeout(GRACE, db.settle()).await;
+            return r.map_err(|e| if e.kind == Trouble::Failed { SqlError { transaction: e.transaction, ..SqlError::new(why, message) } } else { e });
+        }
+    }
+    drop(work);
+    db.abandon().await;
+    let _ = timeout(Duration::from_secs(2), db.cancel()).await;
+    Err(SqlError { help: Some("The connection was closed to do that. An open transaction is rolled back.".into()), ..SqlError::new(why, message) })
+}
+
+/// What this app takes of the computer's memory.
+fn memory() -> usize {
+    // On Windows the first number shrinks when the system is short of memory.
+    memory_stats::memory_stats().map_or(0, |m| if cfg!(windows) { m.virtual_mem } else { m.physical_mem })
+}
+
+/// What a row counts towards [`MAX_BYTES`].
+pub(crate) fn size(row: &Row) -> usize {
+    row.iter().map(|v| CELL + v.as_ref().map_or(0, String::len)).sum()
+}
+
 pub(crate) fn cut(v: &str, any: &mut bool) -> String {
     if v.len() <= LONG {
         return v.into();
@@ -214,4 +332,60 @@ pub(crate) fn cut(v: &str, any: &mut bool) -> String {
     *any = true;
     let end = (0..=LONG).rev().find(|i| v.is_char_boundary(*i)).unwrap_or(0);
     format!("{}…", &v[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A server that sends without end and never listens.
+    #[derive(Default)]
+    struct Deaf {
+        runner: Runner,
+        sends: usize,
+        abandoned: AtomicBool,
+    }
+
+    impl Engine for Deaf {
+        fn runner(&self) -> &Runner {
+            &self.runner
+        }
+
+        async fn attempt(&self, _: &str, _: bool, _: impl FnMut(Event) + Send) -> Result<Outcome> {
+            let mut kept = Vec::new();
+            loop {
+                kept.push(vec![1u8; self.sends]);
+                sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        async fn cancel(&self) {}
+        async fn settle(&self) {}
+        async fn abandon(&self) {
+            self.abandoned.store(true, Ordering::Relaxed);
+        }
+    }
+
+    // One test, because memory is measured for the whole process.
+    #[tokio::test]
+    async fn ends_whatever_the_server_does() {
+        let db = Deaf { sends: 16 << 20, ..Deaf::default() };
+        let before = memory();
+        let e = run(&db, "", false, Duration::from_secs(30), |_| {}).await.unwrap_err();
+        assert_eq!(e.kind, Trouble::TooBig);
+        assert!(db.abandoned.load(Ordering::Relaxed));
+        assert!(memory() < before + (64 << 20), "it's given back");
+
+        tokio::time::pause();
+        let db = Deaf::default();
+        let (r, ()) = tokio::join!(run(&db, "", false, Duration::from_secs(300), |_| {}), async {
+            sleep(Duration::from_secs(1)).await;
+            db.runner.stop();
+        });
+        assert_eq!(r.unwrap_err().kind, Trouble::Stopped);
+        assert!(db.abandoned.load(Ordering::Relaxed));
+        let t = tokio::time::Instant::now();
+        assert_eq!(run(&db, "", false, Duration::from_secs(300), |_| {}).await.unwrap_err().kind, Trouble::TimedOut);
+        assert_eq!(t.elapsed().as_secs(), 310);
+    }
 }

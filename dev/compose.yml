@@ -9,18 +9,29 @@ services:
     ports: ["127.0.0.1:16379:6379"]
     restart: unless-stopped
     healthcheck: { test: ["CMD", "redis-cli", "ping"], interval: 2s, retries: 30 }
+  # Only for testing TLS, so it holds no data. The other two servers take both.
+  redis-tls:
+    image: redis:8.2
+    command: ["redis-server", "--save", "", "--port", "0", "--tls-port", "6379", "--tls-cert-file", "/tls/server.crt", "--tls-key-file", "/tls/server.key", "--tls-ca-cert-file", "/tls/ca.crt", "--tls-auth-clients", "no"]
+    ports: ["127.0.0.1:16380:6379"]
+    volumes: ["./tls:/tls:ro"]
+    restart: unless-stopped
+    healthcheck: { test: ["CMD", "redis-cli", "--tls", "--insecure", "ping"], interval: 2s, retries: 30 }
   postgres:
     image: postgres:17
+    # PostgreSQL insists on a key file only it can read.
+    entrypoint: ["sh", "-c", "install -o postgres -m 600 /tls/server.key /tls/server.crt /var/lib/postgresql/ && exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/var/lib/postgresql/server.crt -c ssl_key_file=/var/lib/postgresql/server.key"]
     environment: { POSTGRES_USER: nova, POSTGRES_PASSWORD: nova-dev, POSTGRES_DB: shop }
     ports: ["127.0.0.1:15432:5432"]
-    volumes: ["pg:/var/lib/postgresql/data"]
+    volumes: ["pg:/var/lib/postgresql/data", "./tls:/tls:ro"]
     restart: unless-stopped
     healthcheck: { test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "nova", "-d", "shop"], interval: 2s, retries: 30 }
   mssql:
     image: mcr.microsoft.com/mssql/server:2022-latest
+    command: ["bash", "-c", "/opt/mssql/bin/mssql-conf set network.tlscert /tls/server.crt && /opt/mssql/bin/mssql-conf set network.tlskey /tls/server.key && exec /opt/mssql/bin/sqlservr"]
     environment: { ACCEPT_EULA: "Y", MSSQL_PID: Developer, MSSQL_SA_PASSWORD: "Nova-dev-2026", MSSQL_MEMORY_LIMIT_MB: "2048" }
     ports: ["127.0.0.1:11433:1433"]
-    volumes: ["mssql:/var/opt/mssql"]
+    volumes: ["mssql:/var/opt/mssql", "./tls:/tls:ro"]
     restart: unless-stopped
     healthcheck:
       test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P \"$$MSSQL_SA_PASSWORD\" -Q 'select 1' -b >/dev/null"]

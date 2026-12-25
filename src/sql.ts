@@ -244,3 +244,25 @@ export function outcomeText(sql: string, o: { rows: number; elapsedMs: number; t
   if (hasColumns) return `${plural(o.rows)} in ${took(o.elapsedMs)}`;
   return /^\s*(insert|update|delete|merge|with)\b/i.test(sql) || o.rows > 0 ? `${plural(o.rows)} changed in ${took(o.elapsedMs)}` : `Done in ${took(o.elapsedMs)}`;
 }
+
+/** Wider values push their own line out instead of padding all the others. */
+const WIDEST = 80;
+const LONGEST = 2000;
+const plain = (v: string | null) => (v === null ? "NULL" : v.slice(0, LONGEST).replace(/\r?\n|\r/g, "↵").replaceAll("\t", " "));
+/** How many characters each column takes as text. */
+export function rawWidths(columns: Column[], rows: Row[]): number[] {
+  const widths = columns.map((c) => Math.min(WIDEST, c.name.length));
+  for (const r of rows) for (let i = 0; i < widths.length; i++) if (widths[i] < WIDEST) widths[i] = Math.min(WIDEST, Math.max(widths[i], r[i]?.length ?? 4));
+  return widths;
+}
+export function rawLine(row: Row, columns: Column[], widths: number[]): string {
+  let out = "";
+  for (let i = 0; i < row.length && out.length < 20_000; i++) out += (i ? " | " : "") + (columns[i].numeric ? plain(row[i]).padStart(widths[i]) : plain(row[i]).padEnd(widths[i]));
+  return out;
+}
+
+/** Rows as spreadsheets take them: tabs between cells, the names on top. */
+export function tabbed(columns: Column[], rows: Row[], order: number[]): string {
+  const cell = (v: string | null) => (v === null ? "" : /[\t\n\r"]/.test(v) ? `"${v.replaceAll('"', '""')}"` : v);
+  return [columns.map((c) => c.name), ...order.map((r) => rows[r])].map((r) => r.map(cell).join("\t")).join("\n");
+}
