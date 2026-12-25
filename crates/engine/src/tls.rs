@@ -1,23 +1,42 @@
 //! Certificates to trust besides the ones this computer already does. Cloud
 //! databases and companies often have a certificate authority of their own.
 
+use std::io::Read;
+use std::path::{Component, Path, Prefix};
+
 use url::Url;
 
 use crate::redis_keys::KeyError;
 
 /// The address parameter with the file's path, as `psql` calls it.
 pub(crate) const ROOT: &str = "sslrootcert";
+const MAX: u64 = 4 * 1024 * 1024;
 
 pub(crate) fn read(path: &str) -> Result<Vec<u8>, String> {
-    if !std::path::Path::new(path).is_absolute() {
-        return Err(format!("The certificate’s path has to be a full one, not {path}."));
+    if !on_this_computer(Path::new(path)) {
+        return Err(format!("The certificate’s path has to be a full one on this computer, not {path}."));
     }
+    let failed = |e: std::io::Error| format!("The certificate {path} can’t be read: {e}");
     // Any file could be named here, and none of these is ever big.
-    let size = std::fs::metadata(path).map_err(|e| format!("The certificate {path} can’t be read: {e}"))?.len();
-    if size > 4 * 1024 * 1024 {
+    if !std::fs::metadata(path).map_err(failed)?.is_file() {
+        return Err(format!("{path} isn’t a file."));
+    }
+    let mut text = Vec::new();
+    std::fs::File::open(path).map_err(failed)?.take(MAX + 1).read_to_end(&mut text).map_err(failed)?;
+    if text.len() as u64 > MAX {
         return Err(format!("{path} is too big to be a certificate."));
     }
-    std::fs::read(path).map_err(|e| format!("The certificate {path} can’t be read: {e}"))
+    Ok(text)
+}
+
+/// Windows signs in to whichever server a path like `\\server\share` names, so a
+/// pasted address could give away the user's sign-in.
+fn on_this_computer(path: &Path) -> bool {
+    path.is_absolute()
+        && match path.components().next() {
+            Some(Component::Prefix(p)) => matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)),
+            _ => true,
+        }
 }
 
 /// A client for a Redis address. `rediss://` checks the server's certificate,
@@ -42,4 +61,18 @@ pub(crate) fn without_root(address: &str) -> Result<(String, Option<String>), Ke
         url.query_pairs_mut().extend_pairs(rest);
     }
     Ok((url.into(), Some(root)))
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn certificates_come_from_this_computer() {
+        for path in [r"\\evil.example\share\ca.crt", "//evil.example/share/ca.crt", r"\\?\UNC\evil.example\share\ca.crt", r"\\.\pipe\x", "ca.crt", r"\ca.crt", "C:ca.crt"] {
+            assert!(!on_this_computer(Path::new(path)), "{path}");
+        }
+        assert!(on_this_computer(Path::new(r"C:\certs\ca.crt")) && on_this_computer(Path::new(r"\\?\C:\certs\ca.crt")));
+        assert!(read(r"C:\Windows").is_err());
+    }
 }

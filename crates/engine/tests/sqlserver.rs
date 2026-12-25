@@ -112,6 +112,11 @@ async fn read_only_and_production() {
     assert_eq!(db.run("insert dbo.t_nova_ro values (1), (2)", true, LIMIT, |_| {}).await.unwrap().rows, 2);
     assert_eq!(run(&db, "begin tran").await.unwrap().0.transaction, Transaction::Open);
     assert_eq!(run(&db, "commit delete from dbo.t_nova_ro").await.unwrap_err().kind, Trouble::Confirm);
+    // A read in it is undone to where it started, and what was written before stays.
+    db.run("insert dbo.t_nova_ro values (3)", true, LIMIT, |_| {}).await.unwrap();
+    let (o, events) = run(&db, "select count(*) from dbo.t_nova_ro").await.unwrap();
+    assert_eq!((first(&events), o.transaction), ("3", Transaction::Open));
+    assert_eq!(first(&run(&db, "select count(*) from dbo.t_nova_ro").await.unwrap().1), "3");
     assert!(db.set_read_only(true).await.is_err());
     assert_eq!(run(&db, "rollback").await.unwrap().0.transaction, Transaction::None);
     assert_eq!(count().await, "2");

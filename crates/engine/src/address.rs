@@ -1,6 +1,8 @@
 //! Splits passwords out of server addresses, so the two can be stored apart.
 
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+use redis::{ConnectionAddr, IntoConnectionInfo};
+use serde::Serialize;
 use url::Url;
 
 use crate::redis_keys::KeyError;
@@ -88,10 +90,80 @@ pub fn join(url: &str, password: Option<&str>) -> Result<String, KeyError> {
     Ok(url.into())
 }
 
+/// How far the way to a server can be trusted.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Way {
+    /// Not encrypted.
+    Open,
+    /// Encrypted if the server offers it.
+    Maybe,
+    /// Encrypted, without checking who the server is.
+    Unchecked,
+    Checked,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct Safety {
+    /// Every host in the address is this computer.
+    pub local: bool,
+    pub way: Way,
+}
+
+/// Judges an address by what connecting to it would do.
+pub fn safety(text: &str) -> Result<Safety, KeyError> {
+    let url = split(text)?.url;
+    let (local, way) = if is_postgres(&url) {
+        crate::postgres::safety(&url).map_err(|_| KeyError::Address)?
+    } else if is_sql_server(&url) {
+        crate::sqlserver::target(&url).map_err(|_| KeyError::Address)?.safety()
+    } else {
+        let info = crate::tls::without_root(&url)?.0.into_connection_info().map_err(|_| KeyError::Address)?;
+        match info.addr() {
+            ConnectionAddr::Tcp(host, _) => (is_local(host), Way::Open),
+            ConnectionAddr::TcpTls { host, insecure, .. } => (is_local(host), if *insecure { Way::Unchecked } else { Way::Checked }),
+            ConnectionAddr::Unix(_) => (true, Way::Open),
+            _ => (false, Way::Open),
+        }
+    };
+    Ok(Safety { local, way })
+}
+
+pub(crate) fn is_local(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost") || host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|a| a.is_loopback())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use redis::IntoConnectionInfo;
+
+    #[test]
+    fn judges_addresses_by_what_connecting_does() {
+        for (text, local, way) in [
+            ("redis://localhost:6379", true, Way::Open),
+            ("redis://[::1]/0", true, Way::Open),
+            ("redis://10.0.0.5", false, Way::Open),
+            ("rediss://cache.example", false, Way::Checked),
+            ("rediss://cache.example#insecure", false, Way::Unchecked),
+            ("postgres://db.example/shop", false, Way::Checked),
+            ("postgres://localhost/shop", true, Way::Maybe),
+            ("postgres://db.example/shop?sslmode=prefer", false, Way::Maybe),
+            ("postgres://db.example/shop?sslmode=require", false, Way::Unchecked),
+            ("postgres://db.example/shop?sslmode=disable", false, Way::Open),
+            ("postgres://db.example/shop?ssl%6Dode=disable", false, Way::Open),
+            ("postgres://localhost/shop?host=db.example", false, Way::Checked),
+            ("postgres://localhost/shop?hostaddr=10.0.0.5", false, Way::Checked),
+            ("sqlserver://db.example", false, Way::Checked),
+            ("sqlserver://db.example?encrypt=true&encrypt=false", false, Way::Open),
+            ("sqlserver://db.example?trustServerCertificate=true", false, Way::Unchecked),
+            ("Server=db.example;User Id=ada;Encrypt='no'", false, Way::Open),
+            ("Server=localhost;Server=db.example;User Id=ada;Trust Server Certificate=True", false, Way::Unchecked),
+            (r"Server=.\SQLEXPRESS;Database=x;User Id=ada", true, Way::Checked),
+        ] {
+            assert_eq!(safety(text).ok(), Some(Safety { local, way }), "{text}");
+        }
+        assert!(safety("half").is_err());
+    }
 
     #[test]
     fn passwords_come_out_and_go_back_unchanged() {

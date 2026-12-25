@@ -103,9 +103,21 @@ npm run test:db      # engine against the test servers
 npm run bench:map    # the map's speed targets, on the 5 million keys
 ```
 
+## Installers
+
+```bash
+npm run installer              # for the system you're on, in target/release/bundle
+npm run installer:linux        # .deb, .rpm and .AppImage from any computer with Docker, in target/linux
+npm run installer:linux:smoke  # installs the .deb in a clean container, opens the app and saves two pictures of it
+```
+
+- Windows gets one `.exe` that installs for the current user, without administrator rights. macOS gets a `.dmg` for Intel and Apple silicon, from macOS 13.3. Linux needs glibc 2.35, so Ubuntu 22.04, Debian 12, Fedora 36 or newer, and a keyring such as GNOME Keyring or KWallet for passwords and history.
+- A Mac app can only be built on a Mac. The `Installers` workflow in `.github/workflows` builds and tests on all three systems once the repository is on GitHub.
+- Nothing is signed yet, so Windows and macOS warn before the first start.
+
 ## Layout
 
 - `crates/engine`: talks to the databases. Knows nothing about the window.
 - `src-tauri`: the window, and the commands the interface can call.
 - `src`: the interface. The `api.ts`, `sqlApi.ts`, `connections.ts` and `checkup.ts` files choose between the engine and made-up data.
-- `dev`, `scripts/db.mjs`: the test servers.
+- `dev`, `scripts/db.mjs`: the test servers. `dev/linux`, `scripts/linux.mjs`: the Linux installers.
