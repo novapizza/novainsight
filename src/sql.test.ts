@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import { mockSchema as schema } from "./mockSql";
-import { arrange, describe, firstRows, ident, offsetOf, outcomeText, startAt, statementAt, statements, trailSql, ways } from "./sql";
+import { arrange, describe, fileName, firstRows, ident, offsetOf, outcomeText, startAt, statementAt, statements, trailSql, ways } from "./sql";
 import type { Column } from "./sqlApi";
 
 const cut = (t: string, engine: "postgres" | "sqlserver" = "postgres") => statements(t, engine).map((r) => t.slice(r.from, r.to));
@@ -87,4 +87,11 @@ test("sorts numbers as numbers and keeps empty values last", () => {
 test("says what happened", () => {
   const o = { rows: 1, elapsedMs: 11.4, truncated: false };
   expect([outcomeText("select", o, true), outcomeText("update x", { ...o, rows: 0 }, false), outcomeText("create table x", { ...o, rows: 0 }, false), outcomeText("select", { ...o, rows: 10_000, truncated: true }, true)]).toEqual(["1 row in 11 ms", "0 rows changed in 11 ms", "Done in 11 ms", "First 10,000 rows in 11 ms"]);
+});
+
+test("names a file after the table", () => {
+  const c = (table: number | null) => ({ name: "x", type: "", numeric: false, table, num: 1 });
+  expect(fileName([c(null), c(3)], schema)).toBe("orders");
+  expect(fileName([c(null)], schema)).toBe("result");
+  expect(fileName([c(1)], { ...schema, tables: [{ ...schema.tables[0], name: "../Đơn hàng: 2026?" }] })).toBe("Đơn-hàng-2026");
 });

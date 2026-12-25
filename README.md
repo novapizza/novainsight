@@ -75,6 +75,7 @@ They're in `connections.json` in the app's data folder, without passwords. Those
 
 - Results show as a grid or as raw text, one line per row. "Copy rows" copies all shown rows with tabs between the cells, for a spreadsheet.
 
+- Exporting to CSV or JSON runs the query again and writes every row, whole, straight to the file, so size doesn't matter. The time limit applies. Because it runs twice, only queries that just read can be exported, also where edits are allowed. The file appears when it's complete. In CSV, NULL is nothing and empty text is `""`; text that a spreadsheet would run gets an apostrophe in front, unless you turn that off. In JSON, equal column names get a number.
 - Ctrl or ⌘ Enter runs the selection, or the statement at the cursor, one at a time. Esc stops it. In the results, arrow keys move, Enter follows an underlined value and Ctrl or ⌘ C copies one.
 - A query that only reads is ended when its result is full. Sorting and filtering work on the rows shown.
 - Underlined values are primary and foreign keys. The trail looks rows up on a second connection that is always read only and gives up after 5 seconds, so on PostgreSQL it doesn't see what an open transaction changed. On SQL Server it reads uncommitted data, so that locks never make it wait.

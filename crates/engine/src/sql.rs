@@ -18,6 +18,8 @@ pub(crate) const MAX_BYTES: usize = 32 * 1024 * 1024;
 /// Longer values are cut.
 pub(crate) const LONG: usize = 64 * 1024;
 pub(crate) const BATCH: usize = 500;
+/// A batch for a file also ends here, since its values can be of any length.
+pub(crate) const BATCH_BYTES: usize = 1024 * 1024;
 pub(crate) const LOOK_UP_LIMIT: i64 = 50;
 /// What a cell takes besides its text. Counted, or a table with a thousand
 /// empty columns would look small.
@@ -216,6 +218,11 @@ impl Database {
         either!(self, db => db.run(sql, confirmed, limit, on).await)
     }
 
+    /// Runs a query that only reads, without an end to its rows or values.
+    pub(crate) async fn read_all(&self, sql: &str, limit: Duration, on: impl FnMut(Event) + Send) -> Result<Outcome> {
+        either!(self, db => run(&**db, sql, How::Export, limit, on).await)
+    }
+
     pub async fn schema(&self) -> Result<Arc<Schema>> {
         either!(self, db => db.schema().await)
     }
@@ -229,10 +236,26 @@ impl Database {
     }
 }
 
+/// What a query is run for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum How {
+    /// To show. What writes to production comes back as [`Trouble::Confirm`].
+    Show,
+    /// The same, after the user said yes.
+    Confirmed,
+    /// Every row and every value whole, for a file. It has run before, so it
+    /// may only read, whatever the connection allows.
+    Export,
+}
+
+pub(crate) fn only_reads_export() -> SqlError {
+    SqlError { help: Some("An export runs the query again, so it can’t be one that changes something.".into()), ..SqlError::new(Trouble::Failed, "Only queries that just read can be exported.") }
+}
+
 /// What [`run`] needs from a database.
 pub(crate) trait Engine {
     fn runner(&self) -> &Runner;
-    async fn attempt(&self, sql: &str, confirmed: bool, on: impl FnMut(Event) + Send) -> Result<Outcome>;
+    async fn attempt(&self, sql: &str, how: How, on: impl FnMut(Event) + Send) -> Result<Outcome>;
     /// Asks the server to stop what `attempt` runs.
     async fn cancel(&self);
     /// Makes sure a cancel that's still on its way can't hit the next query.
@@ -263,7 +286,7 @@ impl Runner {
 
 /// Runs a query until it's done, the user stops it, or it hits a limit. It ends
 /// then, whatever the server does.
-pub(crate) async fn run<E: Engine>(db: &E, sql: &str, confirmed: bool, limit: Duration, on: impl FnMut(Event) + Send) -> Result<Outcome> {
+pub(crate) async fn run<E: Engine>(db: &E, sql: &str, how: How, limit: Duration, on: impl FnMut(Event) + Send) -> Result<Outcome> {
     let runner = db.runner();
     let _turn = runner.turn.lock().await;
     runner.asked.store(false, Ordering::Relaxed);
@@ -275,7 +298,7 @@ pub(crate) async fn run<E: Engine>(db: &E, sql: &str, confirmed: bool, limit: Du
             sleep(Duration::from_millis(100)).await;
         }
     };
-    let mut work = Box::pin(db.attempt(sql, confirmed, on));
+    let mut work = Box::pin(db.attempt(sql, how, on));
     let why = tokio::select! {
         r = &mut work => return r,
         () = wake => Trouble::Stopped,
@@ -351,7 +374,7 @@ mod tests {
             &self.runner
         }
 
-        async fn attempt(&self, _: &str, _: bool, _: impl FnMut(Event) + Send) -> Result<Outcome> {
+        async fn attempt(&self, _: &str, _: How, _: impl FnMut(Event) + Send) -> Result<Outcome> {
             let mut kept = Vec::new();
             loop {
                 kept.push(vec![1u8; self.sends]);
@@ -371,21 +394,21 @@ mod tests {
     async fn ends_whatever_the_server_does() {
         let db = Deaf { sends: 16 << 20, ..Deaf::default() };
         let before = memory();
-        let e = run(&db, "", false, Duration::from_secs(30), |_| {}).await.unwrap_err();
+        let e = run(&db, "", How::Show, Duration::from_secs(30), |_| {}).await.unwrap_err();
         assert_eq!(e.kind, Trouble::TooBig);
         assert!(db.abandoned.load(Ordering::Relaxed));
         assert!(memory() < before + (64 << 20), "it's given back");
 
         tokio::time::pause();
         let db = Deaf::default();
-        let (r, ()) = tokio::join!(run(&db, "", false, Duration::from_secs(300), |_| {}), async {
+        let (r, ()) = tokio::join!(run(&db, "", How::Show, Duration::from_secs(300), |_| {}), async {
             sleep(Duration::from_secs(1)).await;
             db.runner.stop();
         });
         assert_eq!(r.unwrap_err().kind, Trouble::Stopped);
         assert!(db.abandoned.load(Ordering::Relaxed));
         let t = tokio::time::Instant::now();
-        assert_eq!(run(&db, "", false, Duration::from_secs(300), |_| {}).await.unwrap_err().kind, Trouble::TimedOut);
+        assert_eq!(run(&db, "", How::Show, Duration::from_secs(300), |_| {}).await.unwrap_err().kind, Trouble::TimedOut);
         assert_eq!(t.elapsed().as_secs(), 310);
     }
 }

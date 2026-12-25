@@ -1,8 +1,9 @@
-import { Bookmark, Copy, Pencil, Play, RefreshCw, Square, Table2 } from "lucide-react";
+import { Bookmark, Copy, Download, Pencil, Play, RefreshCw, Square, Table2 } from "lucide-react";
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { Connection, Server } from "./api";
 import { Editor, type EditorHandle, runKey } from "./Editor";
+import { ExportDialog } from "./ExportDialog";
 import { count } from "./format";
 import { Grid, type Sort } from "./Grid";
 import { known, remember } from "./search";
@@ -10,8 +11,8 @@ import { ACCENT_BUTTON, BUTTON, Confirm, FIELD, ICON_BUTTON, type Message, ReadO
 import { drafts, queriesApi, type SavedQuery } from "./queries";
 import { Raw } from "./Raw";
 import { SaveQuery } from "./SaveQuery";
-import { arrange, firstRows, nameColumn, offsetOf, outcomeText, startAt, type Step, tabbed, ways } from "./sql";
-import { type Column, type Row, type Schema, sqlApi, type SqlError, type Table, type Transaction } from "./sqlApi";
+import { arrange, firstRows, nameColumn, fileName, offsetOf, outcomeText, startAt, type Step, tabbed, ways } from "./sql";
+import { type Column, type Format, type Row, type Schema, sqlApi, type SqlError, type Table, type Transaction } from "./sqlApi";
 import { Trail } from "./Trail";
 
 const saveKey = runKey.startsWith("⌘") ? "⌘ S" : "Ctrl S";
@@ -20,6 +21,8 @@ const saveKey = runKey.startsWith("⌘") ? "⌘ S" : "Ctrl S";
 const LISTED = 500;
 
 interface Result {
+  /** What returned it. */
+  sql: string;
   columns: Column[];
   rows: Row[];
 }
@@ -76,6 +79,9 @@ export function Query({ connection, wish, sidebar, onTransaction, queries, onQue
   const [sort, setSort] = useState<Sort>(null);
   const [view, setView] = useState<"grid" | "raw">(() => (localStorage.getItem("results") === "raw" ? "raw" : "grid"));
   const [stopping, setStopping] = useState(false);
+  const [choosing, setChoosing] = useState(false);
+  /** Rows written so far, while a result goes to a file. */
+  const [exported, setExported] = useState<number | null>(null);
   const [trail, setTrail] = useState<{ steps: Step[]; row: number } | null>(null);
   /** What was in the editor last time. null until it's read. */
   const [draft, setDraft] = useState<string | null>(null);
@@ -167,7 +173,7 @@ export function Query({ connection, wish, sidebar, onTransaction, queries, onQue
     sqlApi.run(db.id, what.sql, confirmed, (e) => {
       if (mine !== run.current) return;
       if (e.kind === "columns") {
-        got = { columns: e.data, rows: [] };
+        got = { sql: what.sql, columns: e.data, rows: [] };
         setTrail(null);
         setFilter("");
         setSort(null);
@@ -200,6 +206,30 @@ export function Query({ connection, wish, sidebar, onTransaction, queries, onQue
       setTrail(null);
       setError(e);
       if (e.position && what.from !== null) editor.current?.fail(what.from + offsetOf(what.sql, e.position), e.message);
+    });
+  };
+  const exportTo = (format: Format) => {
+    setChoosing(false);
+    if (!db || running || !result) return;
+    const mine = run.current;
+    setRunning(true);
+    setStopping(false);
+    setExported(0);
+    const over = (t: Transaction) => {
+      if (mine !== run.current) return;
+      setRunning(false);
+      setExported(null);
+      setTransaction(t);
+    };
+    sqlApi.export(db.id, result.sql, format, fileName(result.columns, schema), (n) => mine === run.current && setExported(n)).then((done) => {
+      over(done?.transaction ?? transaction);
+      if (done) say({ kind: "done", text: `${done.rows.toLocaleString("en-US")} ${done.rows === 1 ? "row" : "rows"} exported`, reason: done.path, stays: true });
+    }, (raw) => {
+      const e = asError(raw);
+      over(raw && typeof raw === "object" && "transaction" in raw ? e.transaction : transaction);
+      const longer = e.kind === "timedOut" ? "If it needs longer, raise the limit in Settings." : null;
+      if (e.kind === "stopped") say({ kind: "done", text: "Export stopped, no file was made" });
+      else say({ kind: "error", text: "Couldn’t export this", reason: [e.message, e.help, longer].filter(Boolean).join(" "), stays: true });
     });
   };
   const stop = () => {
@@ -306,7 +336,7 @@ export function Query({ connection, wish, sidebar, onTransaction, queries, onQue
       <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2.5 border-b border-line bg-toolbar p-2.5">
         {running ? <button className={BUTTON} disabled={stopping} onClick={stop}><Square size={16} /> Stop</button> : <button className={ACCENT_BUTTON} disabled={!db} onClick={() => start(editor.current?.chosen() ?? null)}><Play size={16} /> Run</button>}
         <kbd className="rounded-md border border-line px-1.5 py-0.5 font-sans text-[10px]">{running ? "Esc" : runKey}</kbd>
-        <span role="status" className="text-fg tabular-nums">{failed ? "" : !db ? "Connecting…" : stopping && running ? "Stopping…" : running ? <Running /> : status}</span>
+        <span role="status" className="text-fg tabular-nums">{failed ? "" : !db ? "Connecting…" : stopping && running ? "Stopping…" : exported !== null ? (exported ? `Exporting, ${count(exported)} rows` : "Exporting…") : running ? <Running /> : status}</span>
         {transaction !== "none" && (
           <span className="flex items-center gap-2">
             <span className="text-warning-text">{transaction === "open" ? "Transaction open" : "Transaction failed"}</span>
@@ -318,6 +348,7 @@ export function Query({ connection, wish, sidebar, onTransaction, queries, onQue
           {result && result.rows.length > 0 && <input aria-label="Filter rows" value={filter} onChange={(e) => setFilter(e.target.value)} placeholder="Filter these rows" spellCheck={false} className={`${FIELD} h-8 w-[220px]`} />}
           {result && result.columns.length > 0 && <Segments label="Show results as" hideLabel value={view} onPick={(v) => (setView(v), localStorage.setItem("results", v))} options={[["grid", "Grid"], ["raw", "Raw"]]} />}
           {result && order.length > 0 && <button className={ICON_BUTTON} aria-label="Copy rows" disabled={running} onClick={() => void copy(tabbed(result.columns, result.rows, order), `${order.length.toLocaleString("en-US")} ${order.length === 1 ? "row" : "rows"} copied`)}><Copy size={16} /></button>}
+          {result && result.columns.length > 0 && <button className={ICON_BUTTON} aria-label="Export to a file" disabled={running} onClick={() => setChoosing(true)}><Download size={16} /></button>}
           <button className={BUTTON} onClick={save}><Bookmark size={16} /> Save query <kbd className="rounded-md border border-line px-1.5 py-0.5 font-sans text-[10px]">{saveKey}</kbd></button>
           {production && db && <ReadOnly on={readOnly} onChange={lock} what="You’ll confirm each statement that writes." />}
         </div>
@@ -346,6 +377,7 @@ export function Query({ connection, wish, sidebar, onTransaction, queries, onQue
       ) : (
         view === "grid" && linked.some(Boolean) && result!.rows.length > 0 && <p className="shrink-0 border-t border-line bg-toolbar px-3.5 py-2">Click an underlined value, or press Enter on it, to walk to the row it points at.</p>
       )}
+      {choosing && <ExportDialog onExport={exportTo} onCancel={() => setChoosing(false)} />}
       {saving && (
         <SaveQuery
           connection={connection.url}

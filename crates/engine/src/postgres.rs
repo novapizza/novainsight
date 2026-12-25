@@ -27,7 +27,7 @@ use tokio_postgres::{AsyncMessage, CancelToken, Client, Config, SimpleQueryMessa
 use url::Url;
 
 use crate::address::Way;
-use crate::sql::{BATCH, Engine, LONG, LOOK_UP_LIMIT, MAX_BYTES, MAX_COLUMNS, MAX_ROWS, MAX_TABLES, Runner, cut, size};
+use crate::sql::{BATCH, BATCH_BYTES, Engine, How, LONG, LOOK_UP_LIMIT, MAX_BYTES, MAX_COLUMNS, MAX_ROWS, MAX_TABLES, Runner, cut, only_reads_export, size};
 pub use crate::sql::{Column, Event, Link, LookUp, Outcome, Row, Schema, SqlError, Table, TableColumn, Transaction, Trouble};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
@@ -186,8 +186,8 @@ impl Engine for Postgres {
         &self.runner
     }
 
-    async fn attempt(&self, sql: &str, confirmed: bool, on: impl FnMut(Event) + Send) -> Result<Outcome> {
-        self.attempt(sql, confirmed, on).await
+    async fn attempt(&self, sql: &str, how: How, on: impl FnMut(Event) + Send) -> Result<Outcome> {
+        self.attempt(sql, how, on).await
     }
 
     async fn cancel(&self) {
@@ -266,10 +266,10 @@ impl Postgres {
 
     /// Runs one statement. Rows arrive through `on` while it runs.
     pub async fn run(&self, sql: &str, confirmed: bool, limit: Duration, on: impl FnMut(Event) + Send) -> Result<Outcome> {
-        crate::sql::run(self, sql, confirmed, limit, on).await
+        crate::sql::run(self, sql, if confirmed { How::Confirmed } else { How::Show }, limit, on).await
     }
 
-    async fn attempt(&self, sql: &str, confirmed: bool, on: impl FnMut(Event) + Send) -> Result<Outcome> {
+    async fn attempt(&self, sql: &str, how: How, on: impl FnMut(Event) + Send) -> Result<Outcome> {
         let mut s = self.main.lock().await;
         if s.client.is_closed() {
             let lost = s.transaction != Transaction::None;
@@ -292,8 +292,12 @@ impl Postgres {
         if read_only && (inside || begins) {
             return Err(SqlError::new(Trouble::ReadOnly, "This connection is read only, so every query already runs in a transaction of its own."));
         }
-        let ask = self.production && !confirmed;
+        let export = how == How::Export;
+        let ask = export || self.production && how == How::Show;
         let looks = matches!(word.as_str(), "select" | "table" | "values" | "show" | "explain" | "with");
+        if export && !looks {
+            return Err(SqlError { transaction: s.transaction, ..only_reads_export() });
+        }
         if inside && ask && !looks && !matches!(word.as_str(), "commit" | "end" | "rollback" | "abort") {
             return Err(SqlError { transaction: s.transaction, ..SqlError::new(Trouble::Confirm, "This may write to production.") });
         }
@@ -311,7 +315,7 @@ impl Postgres {
         }
         let reads = read_only || matches!(word.as_str(), "select" | "table" | "values" | "show" | "explain");
         let r = match self.runner.go_on() {
-            Ok(()) => self.stream(&s.client, sql, reads && !inside, on).await,
+            Ok(()) => self.stream(&s.client, sql, reads && !inside, export, on).await,
             Err(e) => Err(e),
         };
         if r.as_ref().is_ok_and(|(_, ended)| *ended) {
@@ -332,6 +336,7 @@ impl Postgres {
             Err(mut e) => {
                 e.transaction = s.transaction;
                 match e.code.as_str() {
+                    "25006" | "25001" if export => e = SqlError { transaction: e.transaction, ..only_reads_export() },
                     // It writes, or it can't run inside a transaction at all, like VACUUM.
                     "25006" | "25001" if guarded && read_only => (e.kind, e.message, e.position) = (Trouble::ReadOnly, "This connection is read only. Allow edits first.".into(), None),
                     "25006" | "25001" if guarded || trial => (e.kind, e.message, e.position) = (Trouble::Confirm, "This writes to production.".into(), None),
@@ -343,7 +348,7 @@ impl Postgres {
     }
 
     /// The result, and whether the query was ended early for being too long.
-    async fn stream(&self, client: &Client, sql: &str, may_end: bool, mut on: impl FnMut(Event) + Send) -> Result<(Outcome, bool)> {
+    async fn stream(&self, client: &Client, sql: &str, may_end: bool, all: bool, mut on: impl FnMut(Event) + Send) -> Result<(Outcome, bool)> {
         let started = Instant::now();
         // Preparing tells the columns and where they come from. It also makes
         // sure there's only one statement.
@@ -371,7 +376,7 @@ impl Postgres {
                     if out.truncated {
                         continue;
                     }
-                    if sent + batch.len() >= MAX_ROWS || bytes >= MAX_BYTES {
+                    if !all && (sent + batch.len() >= MAX_ROWS || bytes >= MAX_BYTES) {
                         out.truncated = true;
                         if may_end {
                             ended = true;
@@ -379,12 +384,15 @@ impl Postgres {
                         }
                         continue;
                     }
-                    let cells: Row = (0..row.len()).map(|i| row.get(i).map(|v| cut(v, &mut out.cut))).collect();
+                    let cells: Row = (0..row.len()).map(|i| row.get(i).map(|v| if all { v.into() } else { cut(v, &mut out.cut) })).collect();
                     bytes += size(&cells);
                     batch.push(cells);
                     // The first rows go out right away.
-                    if batch.len() >= if sent == 0 { 50 } else { BATCH } {
+                    if batch.len() >= if sent == 0 { 50 } else { BATCH } || all && bytes >= BATCH_BYTES {
                         sent += batch.len();
+                        if all {
+                            bytes = 0;
+                        }
                         on(Event::Rows(std::mem::take(&mut batch)));
                     }
                 }
