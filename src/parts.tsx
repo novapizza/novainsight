@@ -1,5 +1,5 @@
 import { CircleAlert, CircleCheck, Lock, LockOpen, X } from "lucide-react";
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 export const BUTTON = "h-8 px-2.5 inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-line bg-elevated text-xs font-medium text-fg-secondary enabled:hover:bg-elevated-hover enabled:hover:text-fg disabled:text-fg-disabled";
 export const DANGER_BUTTON = `${BUTTON} enabled:hover:text-danger-text`;
@@ -26,7 +26,8 @@ export function Segments<T extends string>({ label, hideLabel, value, options, o
 /** A dialog with a Cancel button. Esc cancels, Enter in a field confirms. */
 export function Confirm({ title, action, disabled, extra, onConfirm, onCancel, children }: { title: string; action: string; disabled?: boolean; /** A button apart from the others, on the left. */ extra?: ReactNode; onConfirm: () => void; onCancel: () => void; children: ReactNode }) {
   const dialog = useRef<HTMLDialogElement>(null);
-  useEffect(() => {
+  // Closed while it's still in the page, the browser gives focus back.
+  useLayoutEffect(() => {
     const d = dialog.current!;
     d.showModal();
     (d.querySelector("input") ?? d).focus();

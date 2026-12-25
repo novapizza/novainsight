@@ -5,6 +5,9 @@
 //! Values and copies are encrypted, and server and key names are stored only as
 //! keyed hashes. What stays readable is when a version was made, by whom ("You"
 //! or "Another client"), how many rows changed and how long the value is.
+//!
+//! Saved queries and unfinished SQL are in the same file, because SQL can hold
+//! values too. Of those, only their number and length can be read.
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -56,13 +59,15 @@ pub enum StoreError {
     Sql(#[from] rusqlite::Error),
     #[error("The history can’t be decrypted.")]
     Locked,
+    #[error("{0}")]
+    Refused(&'static str),
 }
 
-type Result<T> = std::result::Result<T, StoreError>;
+pub(crate) type Result<T> = std::result::Result<T, StoreError>;
 
 const NONCE: usize = 24;
 
-struct Seal {
+pub(crate) struct Seal {
     cipher: XChaCha20Poly1305,
     names: Secret,
 }
@@ -74,21 +79,21 @@ impl Seal {
     }
 
     /// Finds a key's versions without storing its name.
-    fn slot(&self, server: &str, key: &str) -> Vec<u8> {
+    pub(crate) fn slot(&self, server: &str, key: &str) -> Vec<u8> {
         let mut h = blake3::Hasher::new_keyed(&self.names);
         h.update(&(server.len() as u64).to_le_bytes()).update(server.as_bytes()).update(key.as_bytes());
         h.finalize().as_bytes().to_vec()
     }
 
     /// `place` says where the data belongs, so it can't be read from anywhere else.
-    fn close(&self, place: &[u8], data: &[u8]) -> Result<Vec<u8>> {
+    pub(crate) fn close(&self, place: &[u8], data: &[u8]) -> Result<Vec<u8>> {
         let nonce = XNonce::generate();
         let mut out = nonce.to_vec();
         out.extend(self.cipher.encrypt(&nonce, Payload { msg: data, aad: place }).map_err(|_| StoreError::Locked)?);
         Ok(out)
     }
 
-    fn open(&self, place: &[u8], sealed: &[u8]) -> Result<Vec<u8>> {
+    pub(crate) fn open(&self, place: &[u8], sealed: &[u8]) -> Result<Vec<u8>> {
         let (nonce, data) = sealed.split_at_checked(NONCE).ok_or(StoreError::Locked)?;
         let nonce = XNonce::try_from(nonce).map_err(|_| StoreError::Locked)?;
         self.cipher.decrypt(&nonce, Payload { msg: data, aad: place }).map_err(|_| StoreError::Locked)
@@ -119,8 +124,8 @@ fn place(slot: &[u8], at: i64, part: u8) -> Vec<u8> {
 }
 
 pub struct Store {
-    db: Mutex<Connection>,
-    seal: Seal,
+    pub(crate) db: Mutex<Connection>,
+    pub(crate) seal: Seal,
 }
 
 impl Store {
@@ -143,6 +148,8 @@ impl Store {
              create table if not exists sealed (
                id integer primary key autoincrement, slot blob not null,
                at integer not null, by text not null, changes integer not null, view blob, dump blob);
+             create table if not exists queries (id integer primary key autoincrement, query blob not null);
+             create table if not exists drafts (slot blob primary key, draft blob not null);
              create table if not exists fixes (id integer primary key autoincrement, slot blob not null, fix blob not null);
              create index if not exists sealed_slot on sealed (slot, id);",
         )?;

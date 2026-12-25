@@ -1,5 +1,6 @@
 import type { Connection, Found } from "./api";
 import { count } from "./format";
+import type { SavedQuery } from "./queries";
 import { mainSchema, took } from "./sql";
 import type { Schema, Table } from "./sqlApi";
 
@@ -8,7 +9,7 @@ export type Kind = "Table" | "Key" | "Query" | "Command";
 /** What opening something does. `connection` is left out when it doesn't matter. */
 export type Target =
   | { to: "table"; connection: Connection; table: number }
-  | { to: "query"; connection: Connection; sql: string }
+  | { to: "query"; connection: Connection; sql: string; saved?: SavedQuery }
   | { to: "key"; connection: Connection; key: string }
   | { to: "map" | "doctor" | "connection"; connection: Connection }
   | { to: "add" | "settings" | "theme" };
@@ -73,11 +74,18 @@ export function remember(url: string, sql: string, ms: number, rows: number) {
   if (sql.length > 20_000) return;
   ran = [{ url, sql, at: Date.now(), ms, rows }, ...ran.filter((r) => r.url !== url || r.sql !== sql)].slice(0, KEEP);
 }
-export const queryItems = (connections: Connection[]): Item[] =>
+const ABOUT = "Puts it in the editor. It doesn’t run until you say so.";
+export const savedItems = (connections: Connection[], queries: SavedQuery[]): Item[] =>
+  queries.flatMap((q): Item[] => {
+    const c = connections.find((x) => x.url === q.connection);
+    return c ? [{ id: `s ${q.id}`, kind: "Query", name: q.name, detail: `Saved by you, ${c.name}`, about: ABOUT, target: { to: "query", connection: c, sql: q.sql, saved: q } }] : [];
+  });
+/** What ran, without what's saved anyway. */
+export const queryItems = (connections: Connection[], saved: SavedQuery[] = []): Item[] =>
   ran.flatMap((r, i): Item[] => {
     const c = connections.find((x) => x.url === r.url);
-    if (!c) return [];
-    return [{ id: `q ${i} ${r.at}`, kind: "Query", name: r.sql.replace(/\s+/g, " ").trim().slice(0, 200), detail: `Run at ${new Date(r.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}, ${c.name}`, about: "Puts it in the editor. It doesn’t run until you say so.", facts: [["took", took(r.ms)], ["rows", count(r.rows)]], target: { to: "query", connection: c, sql: r.sql } }];
+    if (!c || saved.some((q) => q.connection === r.url && q.sql === r.sql)) return [];
+    return [{ id: `q ${i} ${r.at}`, kind: "Query", name: r.sql.replace(/\s+/g, " ").trim().slice(0, 200), detail: `Run at ${new Date(r.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}, ${c.name}`, about: ABOUT, facts: [["took", took(r.ms)], ["rows", count(r.rows)]], target: { to: "query", connection: c, sql: r.sql } }];
   });
 
 /** How well a word fits, 0 is best. None when it doesn't. */
