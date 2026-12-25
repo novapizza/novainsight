@@ -1,10 +1,10 @@
-import { Clock, Copy, Eye, EyeOff, Lock, LockOpen, Plus, RefreshCw, RotateCcw, Search, Trash2, Undo2 } from "lucide-react";
+import { Clock, Copy, Eye, EyeOff, Plus, RefreshCw, RotateCcw, Search, Trash2, Undo2 } from "lucide-react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type Change, type Environment, type Found, keysApi as api, type KeyView, type Row, type Server, TYPES, type Version } from "./api";
 import { typeLabel } from "./colours";
 import { compare, type Draft, invert, type Note, parseSpan, pathLabel, problem, same, span, toChanges } from "./edits";
 import { bytes, count } from "./format";
-import { ACCENT_BUTTON, BUTTON, Confirm, DANGER_BUTTON, FIELD, ICON_BUTTON, type Message, ROW } from "./parts";
+import { ACCENT_BUTTON, BUTTON, Confirm, DANGER_BUTTON, FIELD, ICON_BUTTON, type Message, ReadOnly, ROW } from "./parts";
 
 const kindIndex = (kind: string) => Math.max(0, TYPES.indexOf(kind as (typeof TYPES)[number]) >= 0 ? TYPES.indexOf(kind as (typeof TYPES)[number]) : 7);
 const kindColour = (kind: string) => `var(--color-kind-${TYPES[kindIndex(kind)]})`;
@@ -28,7 +28,7 @@ interface Props {
   inMemory: boolean;
 }
 
-type Asking = { what: "write"; changes: Change[] } | { what: "delete" } | { what: "expiry" } | { what: "unlock" } | { what: "restore"; version: Version } | { what: "clear" } | null;
+type Asking = { what: "write"; changes: Change[] } | { what: "delete" } | { what: "expiry" } | { what: "restore"; version: Version } | { what: "clear" } | null;
 
 export function Keys({ server, env, readOnly, onReadOnly, search, onSearch, open, onOpen, say, inMemory }: Props) {
   const fail = useCallback((text: string) => (e: unknown) => say({ kind: "error", text, reason: String(e) }), [say]);
@@ -227,7 +227,7 @@ function KeyPage({ server, env, readOnly, onReadOnly, say, inMemory, fail, name,
         <button className={`${ICON_BUTTON} ml-auto`} aria-label="Copy key name" onClick={() => navigator.clipboard.writeText(name).then(() => say({ kind: "done", text: "Key name copied" }), fail("Couldn’t copy"))}><Copy size={16} /></button>
         <button className={ICON_BUTTON} aria-label="Refresh" onClick={() => void load()}><RefreshCw size={16} /></button>
         <button className={DANGER_BUTTON} disabled={!canEdit || live?.big} onClick={() => setAsking({ what: "delete" })}><Trash2 size={16} /> Delete</button>
-        {production && (readOnly ? <button className={BUTTON} onClick={() => setAsking({ what: "unlock" })}><Lock size={16} /> Read only</button> : <button className={BUTTON} onClick={() => onReadOnly(true)}><LockOpen size={16} className="text-warning-text" /> Lock again</button>)}
+        {production && <ReadOnly on={readOnly} onChange={onReadOnly} />}
       </div>
       <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto p-4">
         <div className="flex min-h-8 shrink-0 flex-wrap items-center gap-x-3 gap-y-2">
@@ -296,11 +296,6 @@ function KeyPage({ server, env, readOnly, onReadOnly, say, inMemory, fail, name,
       {asking?.what === "clear" && (
         <Confirm title="Clear this key’s history?" action="Clear history" onCancel={() => setAsking(null)} onConfirm={() => void act("Couldn’t clear history", () => api.clearHistory(server.id, name))}>
           <p className="font-normal">This removes the saved versions from this computer. The key in Redis stays as it is.</p>
-        </Confirm>
-      )}
-      {asking?.what === "unlock" && (
-        <Confirm title="Allow edits on production?" action="Allow edits" onCancel={() => setAsking(null)} onConfirm={() => (setAsking(null), onReadOnly(false))}>
-          <p className="font-normal">You’ll see what each write changes and confirm it. Production is read only again the next time you open it.</p>
         </Confirm>
       )}
       {asking?.what === "expiry" && live && <Expiry production={production} ttl={live.ttl} onCancel={() => setAsking(null)} onSet={(s) => void act("Couldn’t change expiry", () => api.setExpiry(server.id, name, s)).then((ok) => ok && say({ kind: "done", text: s === null ? "Expiry removed" : `Expires in ${span(s * 1000)}` }))} />}

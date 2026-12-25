@@ -4,6 +4,7 @@ import { type Connection, keysApi, type KeyNode, localServers, scanMap, type Ser
 import { dominant, LEGEND, type Mode, typeLabel } from "./colours";
 import { asConnection, connectionsApi, type Saved } from "./connections";
 import { ConnectionDialog } from "./ConnectionDialog";
+import { Doctor } from "./Doctor";
 import { prefixPattern } from "./edits";
 import { bytes, count, percent } from "./format";
 import { KeyMap, type Path, type Size } from "./KeyMap";
@@ -84,7 +85,9 @@ export function App() {
   const [mode, setMode] = useState<Mode>("types");
   const [zoom, setZoom] = useState<Path>([]);
   const [selected, setSelected] = useState<Path>([]);
-  const [screen, setScreen] = useState<"map" | "keys">("map");
+  const [screen, setScreen] = useState<"map" | "keys" | "doctor">("map");
+  /** The connection whose Doctor was opened. It stays, so its work goes on behind other screens. */
+  const [examined, setExamined] = useState<number | null>(null);
   const [saved, setSaved] = useState<Connection[]>([]);
   /** The dialog: a connection to edit, or "new". */
   const [editing, setEditing] = useState<Saved | "new" | null>(null);
@@ -131,6 +134,10 @@ export function App() {
       opened.then((s) => keysApi.disconnect(s.id), () => {});
     };
   }, [current]);
+
+  useEffect(() => {
+    if (screen === "doctor" && server) setExamined(server.id);
+  }, [screen, server]);
 
   const lock = (on: boolean) => {
     if (server) keysApi.setReadOnly(server.id, on).then(() => setReadOnly(on), (e) => setMessage({ kind: "error", text: "Couldn’t change that", reason: String(e) }));
@@ -186,7 +193,7 @@ export function App() {
       <header className="flex h-[53px] shrink-0 items-center gap-2 border-b border-line bg-toolbar px-2.5">
         <Logo />
         <h1 className="mr-8 text-[21px] font-extrabold text-fg">NovaInsight</h1>
-        <nav aria-label="Screens" className="mr-auto"><Segments label="Screen" hideLabel value={screen} onPick={setScreen} options={[["map", "Map"], ["keys", "Keys"]]} /></nav>
+        <nav aria-label="Screens" className="mr-auto"><Segments label="Screen" hideLabel value={screen} onPick={setScreen} options={[["map", "Map"], ["keys", "Keys"], ["doctor", "Doctor"]]} /></nav>
         <button className={ICON_BUTTON} aria-label={light ? "Switch to dark" : "Switch to light"} onClick={() => setLight(!light)}>
           {light ? <Sun size={16} /> : <Moon size={16} />}
         </button>
@@ -218,13 +225,14 @@ export function App() {
             </button>
           ))}
         </nav>
-        {screen === "keys" && (
+        {server && current && examined === server.id && <Doctor key={server.id} server={server} env={current.env} readOnly={readOnly} onReadOnly={lock} hidden={screen !== "doctor"} onBrowse={browse} say={setMessage} />}
+        {(screen === "keys" || (screen === "doctor" && !server)) && (
           <main className="flex min-w-0 flex-1">
             {server && current ? (
               <Keys key={server.id} server={server} env={current.env} readOnly={readOnly} onReadOnly={lock} search={search} onSearch={setSearch} open={openKey} onOpen={setOpenKey} say={setMessage} inMemory={inMemory} />
             ) : (
               <div className="flex flex-1 items-center justify-center bg-content p-6">
-                {serverError ? <p role="alert" className="max-w-lg rounded-lg border border-line bg-danger-subtle px-3 py-2 text-fg select-text">{serverError}</p> : current ? "Connecting…" : "Pick or add a connection to see its keys"}
+                {serverError ? <p role="alert" className="max-w-lg rounded-lg border border-line bg-danger-subtle px-3 py-2 text-fg select-text">{serverError}</p> : current ? "Connecting…" : `Pick or add a connection to ${screen === "keys" ? "see its keys" : "check it"}`}
               </div>
             )}
           </main>

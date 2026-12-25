@@ -15,7 +15,7 @@ async fn redis_map_matches_the_server() {
     assert_eq!(s.scanned, s.total_keys);
     let top: Vec<_> = s.root.children.iter().map(|c| c.name.as_str()).collect();
     for name in ["cache", "session", "cart", "product", "orders", "leaderboard", "rate"] {
-        assert!(top.contains(&name), "{name} missing from {top:?}");
+        assert!(top.contains(&name), "{name} missing from {top:?}. Its keys expire within the hour: npm run db:seed fills them again");
     }
     let find = |g: &str, c: &str| s.root.children.iter().find(|n| n.name == g).unwrap().children.iter().find(|n| n.name == c).unwrap().clone();
     // Types and expiry come through for each kind of key.

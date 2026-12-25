@@ -1,5 +1,5 @@
-import { CircleAlert, CircleCheck, X } from "lucide-react";
-import { type ReactNode, useEffect, useRef } from "react";
+import { CircleAlert, CircleCheck, Lock, LockOpen, X } from "lucide-react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 
 export const BUTTON = "h-8 px-2.5 inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-line bg-elevated text-xs font-medium text-fg-secondary enabled:hover:bg-elevated-hover enabled:hover:text-fg disabled:text-fg-disabled";
 export const DANGER_BUTTON = `${BUTTON} enabled:hover:text-danger-text`;
@@ -44,6 +44,21 @@ export function Confirm({ title, action, disabled, extra, onConfirm, onCancel, c
         </div>
       </form>
     </dialog>
+  );
+}
+
+/** The lock on a production connection. */
+export function ReadOnly({ on, onChange }: { on: boolean; onChange: (on: boolean) => void }) {
+  const [asking, setAsking] = useState(false);
+  return (
+    <>
+      {on ? <button className={BUTTON} onClick={() => setAsking(true)}><Lock size={16} /> Read only</button> : <button className={BUTTON} onClick={() => onChange(true)}><LockOpen size={16} className="text-warning-text" /> Lock again</button>}
+      {asking && (
+        <Confirm title="Allow edits on production?" action="Allow edits" onCancel={() => setAsking(false)} onConfirm={() => (setAsking(false), onChange(false))}>
+          <p className="font-normal">You’ll see what each write changes and confirm it. Production is read only again the next time you open it.</p>
+        </Confirm>
+      )}
+    </>
   );
 }
 

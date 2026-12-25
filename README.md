@@ -1,6 +1,6 @@
 # NovaInsight
 
-A desktop client for Redis, PostgreSQL and SQL Server. So far it has two Redis screens: the keyspace map, and Keys for viewing and editing.
+A desktop client for Redis, PostgreSQL and SQL Server. So far it has three Redis screens: the keyspace map, Keys for viewing and editing, and Doctor for finding and fixing problems.
 
 Tauri 2 with a Rust engine, React 19 and Tailwind 4. The look follows [nova-design](https://github.com/novapizza/nova-design); what differs is in [design/STYLEGUIDE.md](design/STYLEGUIDE.md).
 
@@ -49,6 +49,13 @@ They're in `connections.json` in the app's data folder, without passwords. Those
 - "Clear history" removes one key's versions.
 - Production connections open read only. The engine enforces it, not just the interface. An address that isn't this computer counts as production unless you pick something else.
 - Keys over 4 MB can be edited, but not watched, deleted or restored here.
+
+## What Doctor does
+
+- A check only reads. Up to 200,000 keys it measures every one, above that a sample, so a single huge key can be missed.
+- It looks for keys that never expire but are unused for 30 days or have a throwaway name (`cache`, `session`, …), keys over 1 MB, commands slower than 10 ms in the last day's slow log, hot keys (LFU memory policies only), and failed saves, memory limits and fragmentation.
+- The one fix it runs itself sets an expiry, and needs Redis 7. Redis deletes those keys when the time is up. Until then it can be undone, also after a restart: the fix is kept encrypted in `history.db`. Undo leaves expiries set by others alone.
+- For everything else it shows the commands and advice.
 
 ## Tests
 

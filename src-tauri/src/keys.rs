@@ -16,7 +16,7 @@ type Result<T> = std::result::Result<T, String>;
 type Watches = Arc<Mutex<HashMap<(String, String), Arc<AtomicBool>>>>;
 
 pub struct Keys {
-    store: Arc<Store>,
+    pub store: Arc<Store>,
     kept: Kept,
     /// Open connections by the number the window knows them by.
     servers: Mutex<(u32, HashMap<u32, Arc<Server>>)>,
@@ -29,7 +29,7 @@ impl Keys {
         Self { store, kept, servers: Mutex::default(), watches: Arc::default() }
     }
 
-    fn server(&self, id: u32) -> Result<Arc<Server>> {
+    pub fn server(&self, id: u32) -> Result<Arc<Server>> {
         self.servers.lock().unwrap().1.get(&id).cloned().ok_or_else(|| "This connection is closed. Open it again.".into())
     }
 }
