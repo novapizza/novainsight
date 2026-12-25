@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use nova_engine::address::{join, split};
+use nova_engine::address::{join, same_server, split};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
@@ -89,6 +89,10 @@ impl Book {
             None => None,
         };
         let had = at.is_some_and(|i| list[i].has_password);
+        // The saved password belongs to the server it was saved for.
+        if had && password.is_none() && at.is_some_and(|i| !same_server(&list[i].address, &address.url)) {
+            return Err("This address goes to another server, or signs in differently. Enter the password again, or remove it.".into());
+        }
         let id = entry.id.unwrap_or_else(new_id);
         let name = entry.name.trim().to_owned();
         let saved = Saved {
@@ -192,6 +196,8 @@ mod tests {
         assert_eq!(b.resolve(&target).unwrap(), ("redis://ada:s3cret@cache.example:6379/2".into(), true));
         // Editing keeps the password, replaces it, then removes it.
         assert!(b.save(entry(Some(&c.id), &c.address, None)).unwrap().has_password);
+        assert!(b.save(entry(Some(&c.id), "redis://ada@cache.example:6379/7", None)).unwrap().has_password, "another database");
+        assert!(b.save(entry(Some(&c.id), "redis://ada@evil.example:6379/2", None)).unwrap_err().contains("password again"));
         b.save(entry(Some(&c.id), &c.address, Some("new"))).unwrap();
         assert!(b.resolve(&target).unwrap().0.contains(":new@"));
         assert!(!b.save(entry(Some(&c.id), &c.address, Some(""))).unwrap().has_password);

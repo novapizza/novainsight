@@ -33,6 +33,20 @@ pub fn split(text: &str) -> Result<Address, KeyError> {
     Ok(Address { url, password: password.filter(|p| !p.is_empty()) })
 }
 
+/// Whether both addresses send a password to the same place in the same way:
+/// host, port, user, and encryption. The database may differ.
+pub fn same_server(a: &str, b: &str) -> bool {
+    let to = |text: &str| {
+        let mut url = Url::parse(text).ok()?;
+        // A Unix socket's path is the server; elsewhere it's the database.
+        if url.has_host() {
+            url.set_path("");
+        }
+        Some(url)
+    };
+    to(a).is_some_and(|a| Some(a) == to(b))
+}
+
 /// The address to connect with.
 pub fn join(url: &str, password: Option<&str>) -> Result<String, KeyError> {
     let Some(password) = password else { return Ok(url.into()) };
@@ -61,6 +75,15 @@ mod tests {
             let info = join(&a.url, a.password.as_deref()).unwrap().into_connection_info().unwrap();
             assert_eq!(info.redis_settings().password(), Some(password), "what Redis is sent");
             assert_eq!(info.redis_settings().db(), 2);
+        }
+    }
+
+    #[test]
+    fn knows_when_a_password_would_go_elsewhere() {
+        let old = "rediss://ada@cache.example:6380/2";
+        assert!(same_server(old, "rediss://ada@cache.example:6380/5"));
+        for other in ["redis://ada@cache.example:6380/2", "rediss://ada@evil.example:6380/2", "rediss://ada@cache.example:6381/2", "rediss://bob@cache.example:6380/2", "rediss://ada@cache.example:6380/2#insecure"] {
+            assert!(!same_server(old, other), "{other}");
         }
     }
 
