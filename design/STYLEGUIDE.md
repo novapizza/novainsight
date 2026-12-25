@@ -10,6 +10,7 @@ Values are in `src/index.css`. The user's data brings the colour, so these appea
 - `scale-1` to `scale-4`: more or less of one thing, such as time left or last use.
 - `scale-alert`: keys that never expire.
 - `on-kind`: text on any of these.
+- `code-string`, `code-number`: strings and numbers in the SQL editor. Keywords are bold, not coloured.
 
 ## Words
 
@@ -22,11 +23,17 @@ Values are in `src/index.css`. The user's data brings the colour, so these appea
 - Check: Doctor reading a database. Finding: one thing it noticed. Fix: what Doctor changes itself.
 - Unused: nobody read or wrote the key for 30 days. Never promise that memory "can be freed safely": only the user knows.
 - Keychain: the system's store for secrets, whatever each system calls it.
+- Run: send a statement to the database. Trail: the rows walked through, one card each. Follow: go from a value to the row it points at.
 
 ## Edits
 
 - An unsaved value has a `warning-text` border and says what it was.
-- Writes to production always show each change in a dialog first.
+- Writes to production always show each change, or the SQL statement, in a dialog first.
+
+## Links in data
+
+- A value that leads to a row is underlined. Nothing else is.
+- Beside a foreign key stands the name of the row it points at, in `fg-secondary`.
 
 ## Sign-off
 

@@ -34,7 +34,10 @@ export interface Snapshot {
 
 export type Environment = "Local" | "Staging" | "Production";
 
+export type Engine = "redis" | "postgres";
+
 export interface Connection {
+  engine: Engine;
   name: string;
   detail: string;
   /** What the engine opens: an address, or `saved:` and an id. */
@@ -134,13 +137,16 @@ export const keysApi: KeysApi = usesMock ? mockKeys() : engine;
 /** The servers from `npm run db:up`. Release builds don't list them. */
 export const localServers: Connection[] = usesMock
   ? [
-      { name: "mock", detail: "Made-up data, no server", url: "mock:local", env: "Local" },
-      { name: "mock-prod", detail: "Made-up data, production", url: "mock:prod", env: "Production" },
+      { engine: "redis", name: "mock", detail: "Made-up data, no server", url: "mock:local", env: "Local" },
+      { engine: "redis", name: "mock-prod", detail: "Made-up data, production", url: "mock:prod", env: "Production" },
+      { engine: "postgres", name: "mock-orders", detail: "Made-up tables, no server", url: "mock:orders", env: "Local" },
+      { engine: "postgres", name: "mock-orders-prod", detail: "Made-up tables, production", url: "mock:orders-prod", env: "Production" },
     ]
   : import.meta.env.DEV
     ? [
-        { name: "local-shop", detail: "Test server, 50K keys", url: "redis://127.0.0.1:16379/0", env: "Local" },
-        { name: "local-big", detail: "Test server, 5M keys", url: "redis://127.0.0.1:16379/1", env: "Local" },
+        { engine: "redis", name: "local-shop", detail: "Test server, 50K keys", url: "redis://127.0.0.1:16379/0", env: "Local" },
+        { engine: "redis", name: "local-big", detail: "Test server, 5M keys", url: "redis://127.0.0.1:16379/1", env: "Local" },
+        { engine: "postgres", name: "local-orders", detail: "Test server, PostgreSQL", url: "postgres://nova:nova-dev@127.0.0.1:15432/shop", env: "Local" },
       ]
     : [];
 

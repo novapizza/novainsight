@@ -1,4 +1,4 @@
-//! Splits passwords out of Redis addresses, so the two can be stored apart.
+//! Splits passwords out of server addresses, so the two can be stored apart.
 
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use url::Url;
@@ -12,6 +12,16 @@ pub struct Address {
     pub password: Option<String>,
 }
 
+/// Which server an address is for.
+pub fn is_postgres(url: &str) -> bool {
+    url.starts_with("postgres://") || url.starts_with("postgresql://")
+}
+
+/// The query parameter that can hold the password.
+fn parameter(url: &str) -> &'static str {
+    if is_postgres(url) { "password" } else { "pass" }
+}
+
 fn plain(text: &str) -> Result<String, KeyError> {
     percent_decode_str(text).decode_utf8().map(Into::into).map_err(|_| KeyError::Address)
 }
@@ -22,14 +32,23 @@ pub fn split(text: &str) -> Result<Address, KeyError> {
     if password.is_some() {
         url.set_password(None).map_err(|()| KeyError::Address)?;
     }
-    // Addresses of Unix sockets carry it as `?pass=`.
+    // It can also be a parameter, as in addresses of Unix sockets.
+    let name = parameter(url.as_str());
     let query: Vec<(String, String)> = url.query_pairs().into_owned().collect();
-    if let Some((_, pass)) = query.iter().find(|(k, _)| k == "pass") {
+    if let Some((_, pass)) = query.iter().find(|(k, _)| k == name) {
         password.get_or_insert_with(|| pass.clone());
-        url.query_pairs_mut().clear().extend_pairs(query.iter().filter(|(k, _)| k != "pass"));
+        let rest: Vec<_> = query.iter().filter(|(k, _)| k != name).collect();
+        url.set_query(None);
+        if !rest.is_empty() {
+            url.query_pairs_mut().extend_pairs(rest);
+        }
     }
     let url = url.to_string();
-    redis::Client::open(url.as_str()).map_err(|_| KeyError::Address)?;
+    if is_postgres(&url) {
+        crate::postgres::config(&url).map_err(|_| KeyError::Address)?;
+    } else {
+        redis::Client::open(url.as_str()).map_err(|_| KeyError::Address)?;
+    }
     Ok(Address { url, password: password.filter(|p| !p.is_empty()) })
 }
 
@@ -51,11 +70,12 @@ pub fn same_server(a: &str, b: &str) -> bool {
 pub fn join(url: &str, password: Option<&str>) -> Result<String, KeyError> {
     let Some(password) = password else { return Ok(url.into()) };
     let mut url = Url::parse(url).map_err(|_| KeyError::Address)?;
+    let name = parameter(url.as_str());
     if url.has_host() {
         let encoded = utf8_percent_encode(password, NON_ALPHANUMERIC).to_string();
         url.set_password(Some(&encoded)).map_err(|()| KeyError::Address)?;
     } else {
-        url.query_pairs_mut().append_pair("pass", password);
+        url.query_pairs_mut().append_pair(name, password);
     }
     Ok(url.into())
 }
@@ -76,6 +96,19 @@ mod tests {
             assert_eq!(info.redis_settings().password(), Some(password), "what Redis is sent");
             assert_eq!(info.redis_settings().db(), 2);
         }
+    }
+
+    #[test]
+    fn postgres_passwords_too() {
+        let a = split("postgres://ada:p%40ss@db.example/shop?sslmode=require").unwrap();
+        assert_eq!((a.url.as_str(), a.password.as_deref()), ("postgres://ada@db.example/shop?sslmode=require", Some("p@ss")));
+        let (c, _) = crate::postgres::config(&join(&a.url, Some("w/:%#é")).unwrap()).unwrap();
+        assert_eq!(c.get_password(), Some("w/:%#é".as_bytes()));
+        let a = split("postgresql://ada@db.example/shop?password=s3cret").unwrap();
+        assert_eq!((a.url.as_str(), a.password.as_deref()), ("postgresql://ada@db.example/shop", Some("s3cret")));
+        assert!(!same_server("postgres://ada@db.example/shop?sslmode=verify-full", "postgres://ada@db.example/shop"), "weaker encryption");
+        assert!(!same_server("postgres://ada@db.example/shop", "postgres://ada@db.example/shop?host=evil.example"));
+        assert!(split("postgres://ada@db.example/shop?sslmode=maybe").is_err());
     }
 
     #[test]

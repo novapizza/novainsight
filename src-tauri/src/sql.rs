@@ -1,0 +1,79 @@
+//! The commands behind the Query screen. The rules live in the engine.
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use nova_engine::postgres::{Event, LookUp, Outcome, Postgres, Row, Schema, SqlError, Trouble};
+use tauri::State;
+use tauri::ipc::Channel;
+
+use crate::connections::Book;
+use crate::keys::Connected;
+
+type Result<T> = std::result::Result<T, String>;
+
+/// Open databases by the number the window knows them by.
+#[derive(Default)]
+pub struct Databases(Mutex<(u32, HashMap<u32, Arc<Postgres>>)>);
+
+impl Databases {
+    fn get(&self, id: u32) -> Result<Arc<Postgres>> {
+        self.0.lock().unwrap().1.get(&id).cloned().ok_or_else(|| "This connection is closed. Open it again.".into())
+    }
+}
+
+fn text(e: SqlError) -> String {
+    e.help.map_or(e.message.clone(), |h| format!("{} {h}", e.message))
+}
+
+#[tauri::command]
+pub async fn sql_open(url: String, read_only: bool, open: State<'_, Databases>, book: State<'_, Book>) -> Result<Connected> {
+    let (url, production) = book.resolve(&url)?;
+    let db = Postgres::open(&url, production, read_only || production).await.map_err(text)?;
+    let name = db.name.clone();
+    let mut open = open.0.lock().unwrap();
+    open.0 += 1;
+    let id = open.0;
+    open.1.insert(id, Arc::new(db));
+    Ok(Connected { id, name })
+}
+
+/// Also stops what's running. An open transaction is rolled back by the server.
+#[tauri::command]
+pub async fn sql_close(id: u32, open: State<'_, Databases>) -> Result<()> {
+    let db = open.0.lock().unwrap().1.remove(&id);
+    if let Some(db) = db {
+        let _ = db.stop().await;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn sql_set_read_only(id: u32, on: bool, open: State<'_, Databases>) -> Result<()> {
+    open.get(id)?.set_read_only(on).await.map_err(text)
+}
+
+#[tauri::command]
+pub async fn sql_run(id: u32, sql: String, confirmed: bool, on_event: Channel<Event>, open: State<'_, Databases>) -> std::result::Result<Outcome, SqlError> {
+    let db = open.get(id).map_err(|m| SqlError::new(Trouble::Failed, m))?;
+    db.run(&sql, confirmed, move |e| drop(on_event.send(e))).await
+}
+
+#[tauri::command]
+pub async fn sql_stop(id: u32, open: State<'_, Databases>) -> Result<()> {
+    open.get(id)?.stop().await.map_err(text)
+}
+
+#[tauri::command]
+pub async fn sql_schema(id: u32, open: State<'_, Databases>) -> Result<Arc<Schema>> {
+    open.get(id)?.schema().await.map_err(text)
+}
+
+#[tauri::command]
+pub async fn sql_look_up(id: u32, look: LookUp, open: State<'_, Databases>) -> Result<Vec<Row>> {
+    open.get(id)?.look_up(&look).await.map_err(text)
+}
+
+#[tauri::command]
+pub async fn sql_names(id: u32, table: u32, key: i16, show: i16, values: Vec<String>, open: State<'_, Databases>) -> Result<Vec<(String, Option<String>)>> {
+    open.get(id)?.names(table, key, show, values).await.map_err(text)
+}

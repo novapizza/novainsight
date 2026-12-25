@@ -17,7 +17,10 @@ chacha20poly1305 = "0.11.0"
 blake3 = "1.8.9"
 percent-encoding = "2.3.2"
 url = "2.5.9"
+tokio-postgres = "0.7.19"
+postgres-native-tls = "0.5.3"
+native-tls = "0.2.18"
+futures-util = "0.3.34"
 
 [dev-dependencies]
-tokio-postgres = "0.7.19"
 mssql-tds = "0.5.0"

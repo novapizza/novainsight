@@ -5,6 +5,7 @@ mod doctor;
 mod keys;
 mod map;
 mod past;
+mod sql;
 mod vault;
 
 use std::sync::Arc;
@@ -24,6 +25,7 @@ fn main() {
             app.manage(connections::Book::new(dir.join("connections.json"), Box::new(vault::Keychain(SERVICE))));
             app.manage(map::Running::default());
             app.manage(doctor::Jobs::default());
+            app.manage(sql::Databases::default());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -47,6 +49,14 @@ fn main() {
             doctor::expire_under,
             doctor::undo_expire,
             doctor::stop_job,
+            sql::sql_open,
+            sql::sql_close,
+            sql::sql_set_read_only,
+            sql::sql_run,
+            sql::sql_stop,
+            sql::sql_schema,
+            sql::sql_look_up,
+            sql::sql_names,
             connections::connections,
             connections::save_connection,
             connections::delete_connection,

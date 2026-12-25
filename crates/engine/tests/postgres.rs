@@ -1,0 +1,171 @@
+//! Against the local PostgreSQL. Each test makes and drops a schema of its own.
+use std::sync::Arc;
+use std::time::Duration;
+
+use nova_engine::postgres::{Event, LookUp, Outcome, Postgres, Row, SqlError, Transaction, Trouble};
+
+const URL: &str = "postgres://nova:nova-dev@127.0.0.1:15432/shop";
+
+async fn run(db: &Postgres, sql: &str) -> Result<(Outcome, Vec<Row>), SqlError> {
+    let mut rows = Vec::new();
+    let o = db.run(sql, false, |e| if let Event::Rows(r) = e { rows.extend(r) }).await?;
+    Ok((o, rows))
+}
+
+fn first(rows: &[Row]) -> &str {
+    rows[0][0].as_deref().unwrap()
+}
+
+#[tokio::test]
+#[ignore = "needs the local test servers"]
+async fn shows_values_as_postgres_writes_them() {
+    let db = Postgres::open(URL, false, false).await.unwrap();
+    let mut columns = Vec::new();
+    let mut rows: Vec<Row> = Vec::new();
+    let sql = "select o.id, o.total, null::text as nothing, array[1,2] as list, '{\"a\": 1}'::jsonb as j, 'NaN'::numeric as n, o.customer_id + 1 as sum from orders o where id = 90412";
+    db.run(sql, false, |e| match e {
+        Event::Columns(c) => columns = c,
+        Event::Rows(r) => rows.extend(r),
+    })
+    .await
+    .unwrap();
+    let text = |i: usize| rows[0][i].as_deref();
+    assert_eq!((text(0), text(2), text(3), text(4), text(5)), (Some("90412"), None, Some("{1,2}"), Some("{\"a\": 1}"), Some("NaN")));
+    let schema = db.schema().await.unwrap();
+    let orders = schema.tables.iter().find(|t| t.name == "orders").unwrap();
+    assert_eq!((columns[0].table, columns[0].num, columns[0].numeric), (Some(orders.id), Some(orders.key[0]), true));
+    assert_eq!((columns[6].name.as_str(), columns[6].table), ("sum", None));
+
+    let e = run(&db, "select nope from orders").await.unwrap_err();
+    assert_eq!((e.kind, e.position), (Trouble::Failed, Some(8)));
+    assert!(run(&db, "select 1; select 2").await.unwrap_err().message.contains("multiple commands"));
+    assert!(run(&db, "select $1::int").await.unwrap_err().message.contains("parameters"));
+}
+
+#[tokio::test]
+#[ignore = "needs the local test servers"]
+async fn long_results_end_early_and_leave_the_connection_well() {
+    let db = Postgres::open(URL, false, false).await.unwrap();
+    for _ in 0..3 {
+        let (o, rows) = run(&db, "select a.order_id, repeat('x', 100) from order_items a cross join order_items b").await.unwrap();
+        assert!(o.truncated && rows.len() == 10_000 && o.elapsed_ms < 3000.0, "{o:?}");
+        assert_eq!(first(&run(&db, "select 7").await.unwrap().1), "7", "the next query isn't hit");
+    }
+    let (o, rows) = run(&db, "select * from generate_series(1, 10000)").await.unwrap();
+    assert_eq!((o.truncated, rows.len()), (false, 10_000));
+    let (o, rows) = run(&db, "select repeat('é', 100000)").await.unwrap();
+    assert!(o.cut && first(&rows).ends_with("é…"));
+}
+
+#[tokio::test]
+#[ignore = "needs the local test servers"]
+async fn read_only_cannot_be_talked_around() {
+    let admin = Postgres::open(URL, false, false).await.unwrap();
+    run(&admin, "drop schema if exists t_ro cascade").await.unwrap();
+    run(&admin, "create schema t_ro").await.unwrap();
+    run(&admin, "create table t_ro.t (n int)").await.unwrap();
+    run(&admin, "create function t_ro.sneak() returns int language sql as $$ insert into t_ro.t values (1) returning n $$").await.unwrap();
+
+    let db = Postgres::open(URL, true, true).await.unwrap();
+    for sql in [
+        "insert into t_ro.t values (1)",
+        "with x as (insert into t_ro.t values (1) returning n) select * from x",
+        "select t_ro.sneak()",
+        "/* select */ truncate t_ro.t",
+        "do $$ begin insert into t_ro.t values (1); end $$",
+        "vacuum t_ro.t",
+        "do $$ begin set transaction read write; insert into t_ro.t values (1); end $$",
+        "do $$ begin perform set_config('transaction_read_only', 'off', true); insert into t_ro.t values (1); end $$",
+        "do $$ begin commit; insert into t_ro.t values (1); end $$",
+        "begin",
+    ] {
+        let e = run(&db, sql).await.unwrap_err();
+        assert!(e.kind == Trouble::ReadOnly || sql.starts_with("do $$"), "{sql}: {e}");
+        assert_eq!(first(&run(&admin, "select count(*) from t_ro.t").await.unwrap().1), "0", "{sql}");
+    }
+    assert!(run(&db, "copy t_ro.t to stdout").await.unwrap_err().message.contains("COPY"));
+    // Ways out of a read-only transaction.
+    for sql in ["commit", "commit and chain", "rollback", "set default_transaction_read_only = off", "set session characteristics as transaction read write", "set transaction read write", "select set_config('transaction_read_only', 'off', false)", "reset all"] {
+        let _ = run(&db, sql).await;
+        assert_eq!(run(&db, "insert into t_ro.t values (2)").await.unwrap_err().kind, Trouble::ReadOnly, "after {sql}");
+    }
+    assert_eq!(first(&run(&db, "select count(*) from t_ro.t").await.unwrap().1), "0");
+
+    // Unlocked, production still asks before a write, and only then.
+    db.set_read_only(false).await.unwrap();
+    assert_eq!(run(&db, "insert into t_ro.t values (3)").await.unwrap_err().kind, Trouble::Confirm);
+    assert_eq!(run(&db, "select t_ro.sneak()").await.unwrap_err().kind, Trouble::Confirm);
+    assert_eq!(first(&run(&db, "select count(*) from t_ro.t").await.unwrap().1), "0");
+    assert_eq!(db.run("insert into t_ro.t values (3), (4)", true, |_| {}).await.unwrap().rows, 2);
+    // Locking has to wait for an open transaction.
+    assert_eq!(run(&db, "begin").await.unwrap().0.transaction, Transaction::Open);
+    assert_eq!(run(&db, "delete from t_ro.t").await.unwrap_err().kind, Trouble::Confirm);
+    assert!(db.set_read_only(true).await.is_err());
+    assert_eq!(run(&db, "rollback").await.unwrap().0.transaction, Transaction::None);
+    db.set_read_only(true).await.unwrap();
+    run(&admin, "drop schema t_ro cascade").await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs the local test servers"]
+async fn keeps_track_of_transactions_and_stops() {
+    let db = Arc::new(Postgres::open(URL, false, false).await.unwrap());
+    assert_eq!(run(&db, "select 1").await.unwrap().0.transaction, Transaction::None);
+    assert_eq!(run(&db, "begin").await.unwrap().0.transaction, Transaction::Open);
+    assert_eq!(run(&db, "select 1/0").await.unwrap_err().transaction, Transaction::Failed);
+    assert_eq!(run(&db, "rollback").await.unwrap().0.transaction, Transaction::None);
+    assert_eq!(run(&db, "do $$ begin raise notice 'hello'; end $$").await.unwrap().0.notices, ["NOTICE: hello"]);
+
+    let other = db.clone();
+    let slow = tokio::spawn(async move { run(&other, "select pg_sleep(30)").await.map(|_| ()) });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Looking things up doesn't wait for the running query.
+    assert!(!db.schema().await.unwrap().tables.is_empty());
+    db.stop().await.unwrap();
+    assert_eq!(slow.await.unwrap().unwrap_err().kind, Trouble::Stopped);
+    // Stopping when nothing runs harms nothing.
+    db.stop().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(first(&run(&db, "select 5").await.unwrap().1), "5");
+
+    // A lost connection comes back; a lost transaction is said.
+    run(&db, "begin").await.unwrap();
+    let pid = first(&run(&db, "select pg_backend_pid()").await.unwrap().1).to_owned();
+    let admin = Postgres::open(URL, false, false).await.unwrap();
+    run(&admin, &format!("select pg_terminate_backend({pid})")).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(run(&db, "select 1").await.unwrap_err().message.contains("transaction"));
+    assert_eq!(first(&run(&db, "select 6").await.unwrap().1), "6");
+}
+
+#[tokio::test]
+#[ignore = "needs the local test servers"]
+async fn follows_foreign_keys() {
+    let db = Postgres::open(URL, false, true).await.unwrap();
+    let s = db.schema().await.unwrap();
+    let table = |n: &str| s.tables.iter().find(|t| t.schema == "public" && t.name == n).unwrap();
+    let (orders, customers, items) = (table("orders"), table("customers"), table("order_items"));
+    assert_eq!((orders.rows, items.key.len()), (Some(212_000.0), 2));
+    let link = |from: u32, to: u32| s.links.iter().find(|l| l.from == from && l.to == to).unwrap();
+    assert!(link(orders.id, customers.id).indexed && link(items.id, orders.id).indexed);
+    assert!(!link(table("refunds").id, orders.id).indexed);
+
+    let look = |t: u32, columns: Vec<i16>, value: &str| LookUp { table: t, columns, values: vec![value.into()], limit: 5 };
+    let names = db.names(customers.id, customers.key[0], customers.columns.iter().find(|c| c.name == "name").unwrap().num, vec!["1".into(), "2".into(), "-5".into()]).await.unwrap();
+    assert!(names.len() == 2 && names.iter().all(|(_, n)| n.is_some()));
+    let order = db.look_up(&look(orders.id, orders.key.clone(), "90412")).await.unwrap();
+    let customer = order[0][1].clone().unwrap();
+    let theirs = db.look_up(&look(orders.id, link(orders.id, customers.id).from_columns.clone(), &customer)).await.unwrap();
+    assert!(!theirs.is_empty() && theirs.iter().all(|r| r[1].as_deref() == Some(&customer)));
+    assert!(db.look_up(&look(customers.id, customers.key.clone(), "1 or true")).await.is_err(), "values are only values");
+    assert!(db.look_up(&look(orders.id, vec![99], "1")).await.is_err());
+}
+
+#[tokio::test]
+#[ignore = "needs the local test servers"]
+async fn says_why_it_cannot_connect() {
+    let message = async |url: &str| Postgres::open(url, false, true).await.err().unwrap().message;
+    assert!(message("postgres://nova:wrong@127.0.0.1:15432/shop").await.contains("password authentication failed"));
+    assert!(message("postgres://nova:nova-dev@127.0.0.1:15432/nope").await.contains("does not exist"));
+    assert!(message("postgres://nova:nova-dev@127.0.0.1:15432/shop?sslmode=require").await.contains("TLS"));
+}
