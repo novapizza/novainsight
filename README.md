@@ -19,7 +19,7 @@ npm run app        # the real desktop app
 Docker runs them. On Windows that is Docker inside WSL (`NOVA_WSL_DISTRO`, default `Ubuntu`), so Docker Desktop isn't needed.
 
 ```bash
-npm run db:up        # start all three and wait until they answer
+npm run db:up        # start them and wait until they answer
 npm run db:seed      # fill them with a sample shop, from scratch
 npm run db:seed-big  # 5 million Redis keys, for speed work. Needs about 2 GB of memory
 npm run db:status
@@ -30,10 +30,11 @@ npm run db:wipe      # delete the servers and their data
 | Server | Address | Sign in |
 |---|---|---|
 | Redis 8.2 | `redis://127.0.0.1:16379/0`, big one in `/1` | none |
+| Redis 8.2, only TLS | `rediss://127.0.0.1:16380/0`, empty | none |
 | PostgreSQL 17 | `127.0.0.1:15432`, database `shop` | `nova` / `nova-dev` |
 | SQL Server 2022 Developer | `127.0.0.1,11433`, database `Billing` | `sa` / `Nova-dev-2026` |
 
-They listen on this machine only. SQL Server Developer edition is licensed for development and testing, not production.
+They listen on this machine only. `db:up` also makes a certificate authority and a server certificate in `dev/tls`, valid for a year and not in Git. PostgreSQL and SQL Server take encrypted and plain connections. To check the certificate, add `?sslrootcert=` with the full path of `dev/tls/ca.crt`, or `?serverCertificate=` with that of `dev/tls/server.crt` on SQL Server. SQL Server Developer edition is licensed for development and testing, not production.
 
 ## Saved connections
 
@@ -57,10 +58,25 @@ They're in `connections.json` in the app's data folder, without passwords. Those
 - The one fix it runs itself sets an expiry, and needs Redis 7. Redis deletes those keys when the time is up. Until then it can be undone, also after a restart: the fix is kept encrypted in `history.db`. Undo leaves expiries set by others alone.
 - For everything else it shows the commands and advice.
 
+## Finding things
+
+- Ctrl or ⌘ K searches the tables, keys, queries and commands of every connection. Words can come in any order, and also match the connection or schema.
+- When you start typing, it connects read only to each connection to read its tables. They're kept until the app closes. Keys are searched on each Redis from two characters on, for about a second and a half, so on a big database the count ends in "+".
+- Queries are the last 100 that worked, until the app closes. Picking one puts it in the editor without running it.
+
+## Limits
+
+- Time: a query on PostgreSQL or SQL Server is stopped after a minute. Settings goes from 10 seconds to an hour, never to "no limit". The engine keeps the time, so SQL can't switch it off. It's in `settings.json` in the app's data folder.
+- Stop, the time limit and the memory limit work alike: the server is asked to stop, again every second. If it hasn't after 10 seconds, the connection is closed, which rolls back an open transaction. The server may need longer to notice.
+- Memory: results stop at 10,000 rows or 32 MB, counting 24 bytes for each cell. Values are cut at 64 KB. The drivers read a whole row before the engine sees it, so a query is also stopped when it makes the app grow by 256 MB. The list of tables stops at 20,000 tables or 200,000 columns, and the map at 100,000 prefixes.
+- A result is let go when the next one comes, or when you open another connection.
+
 ## How Query works
 
+- Results show as a grid or as raw text, one line per row. "Copy rows" copies all shown rows with tabs between the cells, for a spreadsheet.
+
 - Ctrl or ⌘ Enter runs the selection, or the statement at the cursor, one at a time. Esc stops it. In the results, arrow keys move, Enter follows an underlined value and Ctrl or ⌘ C copies one.
-- Results stop at 10,000 rows or 32 MB, and values at 64 KB. A query that only reads is ended there. Sorting and filtering work on the rows shown.
+- A query that only reads is ended when its result is full. Sorting and filtering work on the rows shown.
 - Underlined values are primary and foreign keys. The trail looks rows up on a second connection that is always read only and gives up after 5 seconds, so on PostgreSQL it doesn't see what an open transaction changed. On SQL Server it reads uncommitted data, so that locks never make it wait.
 - PostgreSQL: on a read-only connection every statement runs in a read-only transaction, so PostgreSQL itself refuses writes, also those inside functions. When edits are allowed on production, statements are tried read only first, and what writes needs a yes.
 - SQL Server has no such transactions. There the engine reads the SQL, and only batches that are certain to just read (`SELECT`, `WITH`, `DECLARE`) run on a read-only connection. They're rolled back afterwards. Anything else counts as a write, also harmless procedures like `sp_who`.
@@ -71,8 +87,12 @@ They're in `connections.json` in the app's data folder, without passwords. Those
 
 ## Addresses
 
+The connection dialog says how safe an address is.
+
+- Redis: `redis://user@host:6379/0`, or `rediss://` for TLS. `#insecure` at the end encrypts without checking the certificate.
 - PostgreSQL: `postgres://user@host:5432/database`. A server that isn't this computer needs a certificate your system trusts. `?sslmode=require` encrypts without checking it. This is stricter than `psql`.
-- SQL Server: `sqlserver://user@host:1433/database`, or a connection string like `Server=…;Database=…;User Id=…`, which is turned into an address. `?trustServerCertificate=true` skips the certificate check, `?encrypt=strict` asks for TDS 8, `?instance=NAME` finds a named instance. Without a user it signs in with your Windows account. Entra ID isn't supported yet.
+- Redis and PostgreSQL: `?sslrootcert=` and a full path trusts the certificates in that file too, such as a cloud provider's.
+- SQL Server: `sqlserver://user@host:1433/database`, or a connection string like `Server=…;Database=…;User Id=…`, which is turned into an address. `?serverCertificate=` and a full path accepts exactly the certificate in that file, `?trustServerCertificate=true` skips the check, `?encrypt=strict` asks for TDS 8, `?instance=NAME` finds a named instance. Without a user it signs in with your Windows account. Entra ID isn't supported yet.
 
 ## Tests
 

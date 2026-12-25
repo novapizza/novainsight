@@ -1,14 +1,12 @@
 import { Clock, Copy, Eye, EyeOff, Plus, RefreshCw, RotateCcw, Search, Trash2, Undo2 } from "lucide-react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type Change, type Environment, type Found, keysApi as api, type KeyView, type Row, type Server, TYPES, type Version } from "./api";
-import { typeLabel } from "./colours";
+import { kindIndex, kindLabel } from "./colours";
 import { compare, type Draft, invert, type Note, parseSpan, pathLabel, problem, same, span, toChanges } from "./edits";
 import { bytes, count } from "./format";
 import { ACCENT_BUTTON, BUTTON, Confirm, DANGER_BUTTON, FIELD, ICON_BUTTON, type Message, ReadOnly, ROW } from "./parts";
 
-const kindIndex = (kind: string) => Math.max(0, TYPES.indexOf(kind as (typeof TYPES)[number]) >= 0 ? TYPES.indexOf(kind as (typeof TYPES)[number]) : 7);
 const kindColour = (kind: string) => `var(--color-kind-${TYPES[kindIndex(kind)]})`;
-const kindLabel = (kind: string) => (kindIndex(kind) === 7 ? kind : typeLabel(kindIndex(kind)));
 const short = (v: string | null) => (v === null ? "nothing" : v.length > 60 ? `${v.slice(0, 60)}…` : v || "empty");
 
 /** Unsaved edits by server and key, kept while the app is open. */

@@ -55,7 +55,7 @@ pub fn split(text: &str) -> Result<Address, KeyError> {
     } else if is_sql_server(&url) {
         crate::sqlserver::target(&url).map_err(|_| KeyError::Address)?;
     } else {
-        redis::Client::open(url.as_str()).map_err(|_| KeyError::Address)?;
+        redis::Client::open(crate::tls::without_root(&url)?.0).map_err(|_| KeyError::Address)?;
     }
     Ok(Address { url, password: password.filter(|p| !p.is_empty()) })
 }

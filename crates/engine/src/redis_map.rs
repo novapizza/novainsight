@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use redis::aio::{ConnectionLike, MultiplexedConnection};
-use redis::{AsyncConnectionConfig, Client, Pipeline, Value, cmd, pipe};
+use redis::{AsyncConnectionConfig, Pipeline, Value, cmd, pipe};
 use serde::Serialize;
 
 const DEPTH: usize = 3;
@@ -36,6 +36,8 @@ const MAX_CHILDREN: usize = 400;
 /// Children sent to the UI per prefix; the rest are added up into one.
 const SHOWN_CHILDREN: usize = 40;
 const EXAMPLES: usize = 6;
+/// And this many in all. The limit per prefix alone would allow millions.
+const MAX_BRANCHES: usize = 100_000;
 const OVERFLOW: &str = "(other names)";
 
 /// Order of `Node::types`. The UI's `TYPES` list matches it.
@@ -43,8 +45,8 @@ pub const TYPES: [&str; 8] = ["string", "hash", "json", "set", "zset", "list", "
 
 #[derive(Debug, thiserror::Error)]
 pub enum MapError {
-    #[error("This isn’t a Redis address. Use redis://host:6379/0, or rediss:// for a server with TLS.")]
-    Address,
+    #[error(transparent)]
+    Address(Box<crate::redis_keys::KeyError>),
     #[error("Couldn’t connect to Redis. {0}")]
     Connect(redis::RedisError),
     #[error("Redis stopped the scan: {0}")]
@@ -149,7 +151,7 @@ impl<T> Top<T> {
 /// Scan the database `url` points at. `on_snapshot` gets a picture about every
 /// `every`, and a last one with `done` set unless `stop` ended the scan early.
 pub async fn scan(url: &str, every: Duration, stop: &AtomicBool, on_snapshot: impl FnMut(Snapshot)) -> Result<(), MapError> {
-    let client = Client::open(url).map_err(|_| MapError::Address)?;
+    let client = crate::tls::redis(url).map_err(|e| MapError::Address(Box::new(e)))?;
     let config = AsyncConnectionConfig::new().set_connection_timeout(Some(CONNECT_TIMEOUT)).set_response_timeout(Some(REPLY_TIMEOUT));
     let mut con = client.get_multiplexed_async_connection_with_config(&config).await.map_err(MapError::Connect)?;
     scan_on(&mut con, every, stop, false, on_snapshot).await
@@ -168,6 +170,7 @@ pub(crate) async fn scan_on(con: &mut MultiplexedConnection, every: Duration, st
     let mut last = started;
     let mut first = true;
     let mut root = Branch::default();
+    let mut room = MAX_BRANCHES;
     let (mut biggest, mut busiest) = (Top(Vec::new()), Top(Vec::new()));
     let (mut scanned, mut cursor) = (0u64, 0u64);
     loop {
@@ -177,7 +180,7 @@ pub(crate) async fn scan_on(con: &mut MultiplexedConnection, every: Duration, st
             scanned += 1;
             let name = String::from_utf8_lossy(&key);
             let path = prefix(&name);
-            let (branch, path) = root.at(path);
+            let (branch, path) = root.at(path, &mut room);
             branch.seen += 1;
             if branch.examples.len() < EXAMPLES {
                 branch.examples.push(name.into_owned());
@@ -195,7 +198,7 @@ pub(crate) async fn scan_on(con: &mut MultiplexedConnection, every: Duration, st
                     if let Some(uses) = d.uses {
                         busiest.offer(uses, name);
                     }
-                    root.at(path.clone()).0.add(&d);
+                    root.at(path.clone(), &mut room).0.add(&d);
                 }
             }
         }
@@ -308,14 +311,16 @@ fn read_detail(r: &[Value], can: &Can) -> Option<Detail> {
 impl Branch {
     /// The branch for `path`, and the path it ended up at once full prefixes
     /// sent new names to the shared entry.
-    fn at(&mut self, path: Vec<String>) -> (&mut Branch, Vec<String>) {
+    fn at(&mut self, path: Vec<String>, room: &mut usize) -> (&mut Branch, Vec<String>) {
         let mut b = self;
         let mut taken = Vec::with_capacity(path.len());
         for part in path {
-            if b.children.len() >= MAX_CHILDREN && !b.children.contains_key(&part) {
+            let new = !b.children.contains_key(&part);
+            if new && (b.children.len() >= MAX_CHILDREN || *room == 0) {
                 taken.push(OVERFLOW.to_owned());
                 return (b.children.entry(OVERFLOW.to_owned()).or_default(), taken);
             }
+            *room -= usize::from(new);
             taken.push(part.clone());
             b = b.children.entry(part).or_default();
         }
@@ -441,7 +446,7 @@ mod tests {
     #[test]
     fn scales_a_sample_to_the_whole() {
         let mut root = Branch::default();
-        let (b, _) = root.at(prefix("cache:page:1"));
+        let (b, _) = root.at(prefix("cache:page:1"), &mut 10);
         b.seen = 100;
         for bytes in [100, 300] {
             b.add(&Detail { kind: 0, ttl: 1, idle: Some(0), uses: None, bytes });
@@ -456,20 +461,29 @@ mod tests {
     #[test]
     fn a_flood_of_names_stays_bounded_and_loses_nothing() {
         let mut root = Branch::default();
+        let mut room = 1000;
         for i in 0..5000 {
-            root.at(prefix(&format!("user:name{i}x"))).0.seen += 1;
+            root.at(prefix(&format!("user:name{i}x")), &mut room).0.seen += 1;
         }
         assert_eq!(root.children["user"].children.len(), MAX_CHILDREN + 1);
         let n = root.node(String::new(), 1.0);
         assert_eq!(n.keys, 5000.0);
         assert_eq!(n.children[0].children.len(), SHOWN_CHILDREN);
+        for i in 0..5000 {
+            root.at(vec![format!("g{}", i % 100), format!("n{i}")], &mut room).0.seen += 1;
+        }
+        fn all(b: &Branch) -> usize {
+            1 + b.children.values().map(all).sum::<usize>()
+        }
+        assert!(all(&root) < 1200, "{}", all(&root));
+        assert_eq!(root.node(String::new(), 1.0).keys, 10_000.0);
     }
 
     #[test]
     fn a_prefix_that_is_also_a_key_shows_both() {
         let mut root = Branch::default();
-        root.at(prefix("cart")).0.seen = 2;
-        root.at(prefix("cart:active")).0.seen = 3;
+        root.at(prefix("cart"), &mut 10).0.seen = 2;
+        root.at(prefix("cart:active"), &mut 10).0.seen = 3;
         let cart = &root.node(String::new(), 1.0).children[0];
         assert_eq!(cart.keys, 5.0);
         assert!(cart.children.iter().any(|c| c.name == "(directly here)" && c.keys == 2.0));

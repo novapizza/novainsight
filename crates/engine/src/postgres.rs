@@ -8,7 +8,7 @@
 //! Read only isn't decided by reading the SQL. The statement runs inside a
 //! read-only transaction, and PostgreSQL refuses whatever writes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error as _;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -19,13 +19,14 @@ use futures_util::{StreamExt, future, pin_mut};
 use native_tls::TlsConnector;
 use postgres_native_tls::MakeTlsConnector;
 use tokio::sync::Mutex;
+use tokio::task::AbortHandle;
 use tokio_postgres::config::{Host, SslMode};
 use tokio_postgres::error::ErrorPosition;
 use tokio_postgres::types::{Format, IsNull, ToSql, Type, to_sql_checked};
 use tokio_postgres::{AsyncMessage, CancelToken, Client, Config, SimpleQueryMessage};
 use url::Url;
 
-use crate::sql::{BATCH, LONG, LOOK_UP_LIMIT, MAX_BYTES, MAX_ROWS, cut};
+use crate::sql::{BATCH, Engine, LONG, LOOK_UP_LIMIT, MAX_BYTES, MAX_COLUMNS, MAX_ROWS, MAX_TABLES, Runner, cut, size};
 pub use crate::sql::{Column, Event, Link, LookUp, Outcome, Row, Schema, SqlError, Table, TableColumn, Transaction, Trouble};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
@@ -59,6 +60,8 @@ type Result<T> = std::result::Result<T, SqlError>;
 
 struct Session {
     client: Client,
+    /// Reads from the server for `client`.
+    task: AbortHandle,
     transaction: Transaction,
 }
 
@@ -75,7 +78,7 @@ pub struct Postgres {
     main: Mutex<Session>,
     /// Stops what runs on `main`. Outside its lock, which a running query holds.
     cancel: std::sync::Mutex<CancelToken>,
-    stopped: AtomicBool,
+    runner: Runner,
     side: Mutex<Option<Client>>,
     notices: Notices,
     schema: std::sync::Mutex<Arc<Schema>>,
@@ -83,12 +86,19 @@ pub struct Postgres {
 
 /// Reads an address the way `psql` does, with one difference: without an
 /// `sslmode`, a server that isn't this computer has to prove who it is. To
-/// encrypt without that, `sslmode=require` has to be asked for.
-pub(crate) fn config(address: &str) -> std::result::Result<(Config, bool), String> {
+/// encrypt without that, `sslmode=require` has to be asked for. `sslrootcert`
+/// names a file with certificates to trust besides the computer's own.
+pub(crate) struct Tls {
+    verify: bool,
+    root: Option<String>,
+}
+
+pub(crate) fn config(address: &str) -> std::result::Result<(Config, Tls), String> {
     let mut url = Url::parse(address).map_err(|e| e.to_string())?;
     let query: Vec<(String, String)> = url.query_pairs().into_owned().collect();
-    let mode = query.iter().find(|(k, _)| k == "sslmode").map(|(_, v)| v.clone());
-    let rest: Vec<_> = query.iter().filter(|(k, _)| k != "sslmode").collect();
+    let get = |name: &str| query.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+    let (mode, root) = (get("sslmode"), get(crate::tls::ROOT));
+    let rest: Vec<_> = query.iter().filter(|(k, _)| k != "sslmode" && k != crate::tls::ROOT).collect();
     url.set_query(None);
     if !rest.is_empty() {
         url.query_pairs_mut().extend_pairs(rest);
@@ -102,7 +112,7 @@ pub(crate) fn config(address: &str) -> std::result::Result<(Config, bool), Strin
             Host::Unix(_) => true,
         });
     let (ssl, verify) = match mode.as_deref() {
-        None if local => (SslMode::Prefer, false),
+        None if local && root.is_none() => (SslMode::Prefer, false),
         None | Some("verify-ca" | "verify-full") => (SslMode::Require, true),
         Some("disable") => (SslMode::Disable, false),
         Some("allow" | "prefer") => (SslMode::Prefer, false),
@@ -116,7 +126,10 @@ pub(crate) fn config(address: &str) -> std::result::Result<(Config, bool), Strin
     if c.get_hosts().is_empty() {
         return Err("the host is missing".into());
     }
-    Ok((c, verify))
+    if root.is_some() && !verify {
+        return Err(format!("{} needs sslmode=verify-full", crate::tls::ROOT));
+    }
+    Ok((c, Tls { verify, root }))
 }
 
 fn is_local(host: &str) -> bool {
@@ -134,17 +147,17 @@ fn name_of(c: &Config) -> String {
     format!("{host}:{}/{db}", c.get_ports().first().copied().unwrap_or(5432))
 }
 
-async fn connect(config: &Config, tls: &MakeTlsConnector, notices: Notices) -> Result<Client> {
+async fn connect(config: &Config, tls: &MakeTlsConnector, notices: Notices) -> Result<(Client, AbortHandle)> {
     let (client, mut connection) = tokio::time::timeout(CONNECT_TIMEOUT * 2, config.connect(tls.clone()))
         .await
         .map_err(|_| SqlError::new(Trouble::Failed, "The server didn’t answer in time."))??;
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         while let Some(message) = future::poll_fn(|cx| connection.poll_message(cx)).await {
             match message {
                 Ok(AsyncMessage::Notice(n)) => {
                     let mut list = notices.lock().unwrap();
                     if list.len() < 100 {
-                        list.push(format!("{}: {}", n.severity(), n.message()));
+                        list.push(cut(&format!("{}: {}", n.severity(), n.message()), &mut false));
                     }
                 }
                 Ok(_) => {}
@@ -153,30 +166,71 @@ async fn connect(config: &Config, tls: &MakeTlsConnector, notices: Notices) -> R
             }
         }
     });
-    Ok(client)
+    Ok((client, task.abort_handle()))
+}
+
+impl Engine for Postgres {
+    fn runner(&self) -> &Runner {
+        &self.runner
+    }
+
+    async fn attempt(&self, sql: &str, confirmed: bool, on: impl FnMut(Event) + Send) -> Result<Outcome> {
+        self.attempt(sql, confirmed, on).await
+    }
+
+    async fn cancel(&self) {
+        let token = self.cancel.lock().unwrap().clone();
+        let _ = token.cancel_query(self.tls.clone()).await;
+    }
+
+    async fn settle(&self) {
+        absorb(&self.main.lock().await.client).await;
+    }
+
+    async fn abandon(&self) {
+        let mut s = self.main.lock().await;
+        s.task.abort();
+        s.transaction = Transaction::None;
+        while !s.client.is_closed() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+}
+
+/// A cancel can arrive after its query is done. Lets it hit this instead of the next one.
+async fn absorb(client: &Client) {
+    let _ = client.batch_execute("select pg_sleep(0.05)").await;
 }
 
 impl Postgres {
     pub async fn open(address: &str, production: bool, read_only: bool) -> Result<Self> {
-        let (config, verify) = config(address).map_err(|e| SqlError::new(Trouble::Failed, format!("This address can’t be used: {e}.")))?;
-        let tls = TlsConnector::builder().danger_accept_invalid_certs(!verify).danger_accept_invalid_hostnames(!verify).build().map_err(|e| SqlError::new(Trouble::Failed, e.to_string()))?;
+        let failed = |e: String| SqlError::new(Trouble::Failed, e);
+        let (config, Tls { verify, root }) = config(address).map_err(|e| failed(format!("This address can’t be used: {e}.")))?;
+        let mut tls = TlsConnector::builder();
+        tls.danger_accept_invalid_certs(!verify).danger_accept_invalid_hostnames(!verify);
+        if let Some(path) = root {
+            for c in native_tls::Certificate::stack_from_pem(&crate::tls::read(&path).map_err(failed)?).map_err(|e| failed(format!("{path} holds no certificate that can be read: {e}")))? {
+                tls.add_root_certificate(c);
+            }
+        }
+        let tls = tls.build().map_err(|e| failed(e.to_string()))?;
         let tls = MakeTlsConnector::new(tls);
         let notices = Notices::default();
-        let client = connect(&config, &tls, notices.clone()).await.map_err(|mut e| {
+        let (client, task) = connect(&config, &tls, notices.clone()).await.map_err(|mut e| {
             if verify && e.code.is_empty() {
-                e.help = Some("If this server has no certificate your computer trusts, add ?sslmode=require to the address. The connection is then encrypted, but nobody checks that it’s the right server.".into());
+                e.help = Some("If this server has no certificate your computer trusts, add ?sslrootcert= and the path of its CA certificate to the address. Or add ?sslmode=require: the connection is then encrypted, but nobody checks that it’s the right server.".into());
             }
             e
         })?;
         Ok(Self {
             name: name_of(&config),
             cancel: client.cancel_token().into(),
-            main: Session { client, transaction: Transaction::None }.into(),
+            main: Session { client, task, transaction: Transaction::None }.into(),
             config,
             tls,
             production,
             read_only: read_only.into(),
-            stopped: false.into(),
+            runner: Runner::default(),
             side: Mutex::default(),
             notices,
             schema: std::sync::Mutex::default(),
@@ -194,19 +248,20 @@ impl Postgres {
     }
 
     /// Stops the running query, if there is one.
-    pub async fn stop(&self) -> Result<()> {
-        self.stopped.store(true, Ordering::Relaxed);
-        let token = self.cancel.lock().unwrap().clone();
-        Ok(token.cancel_query(self.tls.clone()).await?)
+    pub fn stop(&self) {
+        self.runner.stop();
     }
 
     /// Runs one statement. Rows arrive through `on` while it runs.
-    pub async fn run(&self, sql: &str, confirmed: bool, on: impl FnMut(Event) + Send) -> Result<Outcome> {
+    pub async fn run(&self, sql: &str, confirmed: bool, limit: Duration, on: impl FnMut(Event) + Send) -> Result<Outcome> {
+        crate::sql::run(self, sql, confirmed, limit, on).await
+    }
+
+    async fn attempt(&self, sql: &str, confirmed: bool, on: impl FnMut(Event) + Send) -> Result<Outcome> {
         let mut s = self.main.lock().await;
-        self.stopped.store(false, Ordering::Relaxed);
         if s.client.is_closed() {
             let lost = s.transaction != Transaction::None;
-            s.client = connect(&self.config, &self.tls, self.notices.clone()).await?;
+            (s.client, s.task) = connect(&self.config, &self.tls, self.notices.clone()).await?;
             s.transaction = Transaction::None;
             *self.cancel.lock().unwrap() = s.client.cancel_token();
             if lost {
@@ -243,10 +298,12 @@ impl Postgres {
             s.client.batch_execute("begin read only; select 1").await?;
         }
         let reads = read_only || matches!(word.as_str(), "select" | "table" | "values" | "show" | "explain");
-        let r = self.stream(&s.client, sql, reads && !inside, on).await;
-        if r.as_ref().is_ok_and(|(_, ended)| *ended) || self.stopped.load(Ordering::Relaxed) {
-            // The cancel may arrive late. Let it hit this instead of the next query.
-            let _ = s.client.batch_execute("select 1").await;
+        let r = match self.runner.go_on() {
+            Ok(()) => self.stream(&s.client, sql, reads && !inside, on).await,
+            Err(e) => Err(e),
+        };
+        if r.as_ref().is_ok_and(|(_, ended)| *ended) {
+            absorb(&s.client).await;
         }
         let r = r.map(|(outcome, _)| outcome);
         if trial {
@@ -266,7 +323,6 @@ impl Postgres {
                     // It writes, or it can't run inside a transaction at all, like VACUUM.
                     "25006" | "25001" if guarded && read_only => (e.kind, e.message, e.position) = (Trouble::ReadOnly, "This connection is read only. Allow edits first.".into(), None),
                     "25006" | "25001" if guarded || trial => (e.kind, e.message, e.position) = (Trouble::Confirm, "This writes to production.".into(), None),
-                    "57014" if self.stopped.load(Ordering::Relaxed) => (e.kind, e.message) = (Trouble::Stopped, "Stopped.".into()),
                     _ => {}
                 }
                 Err(e)
@@ -312,7 +368,7 @@ impl Postgres {
                         continue;
                     }
                     let cells: Row = (0..row.len()).map(|i| row.get(i).map(|v| cut(v, &mut out.cut))).collect();
-                    bytes += cells.iter().flatten().map(String::len).sum::<usize>();
+                    bytes += size(&cells);
                     batch.push(cells);
                     // The first rows go out right away.
                     if batch.len() >= if sent == 0 { 50 } else { BATCH } {
@@ -341,7 +397,7 @@ impl Postgres {
     async fn side(&self) -> Result<tokio::sync::MutexGuard<'_, Option<Client>>> {
         let mut side = self.side.lock().await;
         if side.as_ref().is_none_or(Client::is_closed) {
-            let c = connect(&self.config, &self.tls, Notices::default()).await?;
+            let (c, _) = connect(&self.config, &self.tls, Notices::default()).await?;
             c.batch_execute("set default_transaction_read_only = on; set statement_timeout = '5s'").await?;
             *side = Some(c);
         }
@@ -354,8 +410,8 @@ impl Postgres {
         let c = side.as_ref().expect("just connected");
         const SEEN: &str = "c.relkind in ('r','p','v','m','f') and n.nspname not in ('pg_catalog','information_schema') and n.nspname not like 'pg\\_%' and has_schema_privilege(n.oid, 'usage') and not c.relispartition";
         let (tables, columns, keys, links) = (
-            format!("select c.oid, n.nspname::text, c.relname::text, c.relkind::text, c.reltuples::float8 from pg_class c join pg_namespace n on n.oid = c.relnamespace where {SEEN} order by n.nspname, c.relname"),
-            format!("select a.attrelid, a.attnum, a.attname::text, format_type(a.atttypid, a.atttypmod) from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace where a.attnum > 0 and not a.attisdropped and {SEEN} order by a.attrelid, a.attnum"),
+            format!("select c.oid, n.nspname::text, c.relname::text, c.relkind::text, c.reltuples::float8 from pg_class c join pg_namespace n on n.oid = c.relnamespace where {SEEN} order by n.nspname, c.relname limit {}", MAX_TABLES + 1),
+            format!("select a.attrelid, a.attnum, a.attname::text, format_type(a.atttypid, a.atttypmod) from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace where a.attnum > 0 and not a.attisdropped and {SEEN} order by a.attrelid, a.attnum limit {}", MAX_COLUMNS + 1),
             "select conrelid, conkey from pg_constraint where contype = 'p'",
             // Partitions repeat their parent's foreign keys, hence conparentid.
             "select k.conrelid, k.conkey, k.confrelid, k.confkey, exists (select 1 from pg_index i where i.indrelid = k.conrelid and i.indisvalid and i.indpred is null and (i.indkey::int2[])[0:cardinality(k.conkey) - 1] @> k.conkey) from pg_constraint k where k.contype = 'f' and k.conparentid = 0 order by k.conname",
@@ -363,6 +419,7 @@ impl Postgres {
         // The server's version comes along: `show` would need the other protocol.
         let version = "select split_part(current_setting('server_version'), ' ', 1)";
         let (t, a, k, l, v) = future::try_join5(c.query(&tables, &[]), c.query(&columns, &[]), c.query(keys, &[]), c.query(links, &[]), c.query_one(version, &[])).await?;
+        let more = t.len() > MAX_TABLES || a.len() > MAX_COLUMNS;
         let mut by: HashMap<u32, Vec<TableColumn>> = HashMap::new();
         for r in a {
             by.entry(r.get(0)).or_default().push(TableColumn { num: r.get(1), name: r.get(2), kind: r.get(3) });
@@ -380,13 +437,13 @@ impl Postgres {
                 Table { id, schema: r.get(1), name: r.get(2), kind, rows: (rows >= 0.0 && kind != "view").then_some(rows), columns: by.remove(&id).unwrap_or_default(), key: keys.remove(&id).unwrap_or_default() }
             })
             .collect();
-        let seen = |id: u32| tables.iter().any(|t| t.id == id);
+        let seen: HashSet<u32> = tables.iter().map(|t| t.id).collect();
         let links = l
             .iter()
             .map(|r| Link { from: r.get(0), from_columns: r.get(1), to: r.get(2), to_columns: r.get(3), indexed: r.get(4) })
-            .filter(|l| seen(l.from) && seen(l.to))
+            .filter(|l| seen.contains(&l.from) && seen.contains(&l.to))
             .collect();
-        let schema = Arc::new(Schema { version: v.get(0), tables, links });
+        let schema = Arc::new(Schema { version: v.get(0), tables, links, more });
         *self.schema.lock().unwrap() = schema.clone();
         Ok(schema)
     }
@@ -509,10 +566,10 @@ mod tests {
     #[test]
     fn reads_addresses_like_psql() {
         let (c, verify) = config("postgres://ada:p%40ss@db.example:5433/shop?sslmode=verify-full").unwrap();
-        assert_eq!((name_of(&c).as_str(), c.get_user(), c.get_password(), c.get_ssl_mode(), verify), ("db.example:5433/shop", Some("ada"), Some(b"p@ss".as_slice()), SslMode::Require, true));
+        assert_eq!((name_of(&c).as_str(), c.get_user(), c.get_password(), c.get_ssl_mode(), verify.verify), ("db.example:5433/shop", Some("ada"), Some(b"p@ss".as_slice()), SslMode::Require, true));
         let (c, verify) = config("postgresql://ada@localhost").unwrap();
-        assert_eq!((name_of(&c).as_str(), c.get_ssl_mode(), verify), ("localhost:5432/ada", SslMode::Prefer, false));
-        let how = |a: &str| config(a).map(|(c, verify)| (c.get_ssl_mode(), verify)).unwrap();
+        assert_eq!((name_of(&c).as_str(), c.get_ssl_mode(), verify.verify), ("localhost:5432/ada", SslMode::Prefer, false));
+        let how = |a: &str| config(a).map(|(c, verify)| (c.get_ssl_mode(), verify.verify)).unwrap();
         assert_eq!(how("postgres://db.example/shop"), (SslMode::Require, true), "checked unless told otherwise");
         assert_eq!(how("postgres://localhost/shop?hostaddr=10.0.0.5"), (SslMode::Require, true));
         assert_eq!(how("postgres://db.example/shop?sslmode=require"), (SslMode::Require, false));

@@ -1,7 +1,7 @@
 // Local test servers: node scripts/db.mjs up | seed | seed-big | status | down | wipe
 // On Windows, Docker runs inside WSL (NOVA_WSL_DISTRO, default Ubuntu). Elsewhere it's called directly.
 import { spawn, spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -39,6 +39,8 @@ const seedRedis = (keys, db) => run("cargo", ["run", "--release", "-q", "-p", "n
 const commands = {
   async up() {
     keepAlive();
+    mkdirSync(join(root, "dev/tls"), { recursive: true });
+    await dc(["run", "--rm", "--no-deps", "-T", "-v", "./dev/tls:/out", "-v", "./dev/certs.sh:/certs.sh:ro", "--entrypoint", "sh", "postgres", "/certs.sh"]);
     await dc(["up", "-d", "--wait"]);
   },
   async seed() {

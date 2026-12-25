@@ -1,15 +1,19 @@
 import { ArrowDown, ArrowUp } from "lucide-react";
 import { type KeyboardEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { arrange } from "./sql";
 import type { Column, Row } from "./sqlApi";
 
 const HIGH = 28;
 const SPARE = 8;
 
+export type Sort = { column: number; down: boolean } | null;
+
 interface Props {
   columns: Column[];
   rows: Row[];
-  filter: string;
+  /** Row numbers in the order to show them. */
+  order: number[];
+  sort: Sort;
+  onSort: (s: Sort) => void;
   /** Columns whose values lead to a row. */
   linked: boolean[];
   /** What to show beside a linked value. */
@@ -26,13 +30,10 @@ interface Props {
 
 /** Shows any number of rows by drawing only those in view. Arrow keys move,
  *  Enter follows a link, Ctrl or ⌘ C copies the value. */
-export function Grid({ columns, rows, filter, linked, nameOf, named, from, onFollow, onSee, onCopy }: Props) {
+export function Grid({ columns, rows, order, sort, onSort, linked, nameOf, named, from, onFollow, onSee, onCopy }: Props) {
   const box = useRef<HTMLDivElement>(null);
   const [view, setView] = useState({ top: 0, height: 400 });
-  const [sort, setSort] = useState<{ column: number; down: boolean } | null>(null);
   const [at, setAt] = useState({ row: 0, column: 0 });
-  // `rows` is a new array with every batch.
-  const order = useMemo(() => arrange(rows, columns, filter, sort), [rows, columns, filter, sort]);
   const widths = useMemo(() => columns.map((c, i) => {
     const longest = rows.slice(0, 100).reduce((n, r) => Math.max(n, Math.min(60, r[i]?.length ?? 4)), 0);
     return Math.max(72, Math.min(420, Math.max(c.name.length * 7.4 + 20, longest * 7.8) + 28 + (named[i] ? 120 : 0)));
@@ -51,8 +52,7 @@ export function Grid({ columns, rows, filter, linked, nameOf, named, from, onFol
   const first = Math.max(0, Math.floor(view.top / HIGH) - SPARE);
   const last = Math.min(order.length, Math.ceil((view.top + view.height) / HIGH) + SPARE);
   const seen = order.slice(first, last);
-  const seenKey = `${first} ${last} ${order.length} ${sort?.column} ${sort?.down} ${filter}`;
-  useEffect(() => onSee(seen), [seenKey, onSee]);
+  useEffect(() => onSee(seen), [first, last, order, onSee]);
 
   const row = Math.min(at.row, order.length - 1);
   const go = (r: number, c: number) => {
@@ -100,7 +100,7 @@ export function Grid({ columns, rows, filter, linked, nameOf, named, from, onFol
             const on = sort?.column === i;
             return (
               <div key={i} role="columnheader" aria-sort={on ? (sort.down ? "descending" : "ascending") : "none"} className="min-w-0">
-                <button onClick={() => setSort(on && sort.down ? null : { column: i, down: on })} className={`flex h-full w-full items-center gap-1 px-3 font-semibold hover:text-fg ${on ? "text-fg" : ""} ${c.numeric && !named[i] ? "justify-end" : ""}`}>
+                <button onClick={() => onSort(on && sort.down ? null : { column: i, down: on })} className={`flex h-full w-full items-center gap-1 px-3 font-semibold hover:text-fg ${on ? "text-fg" : ""} ${c.numeric && !named[i] ? "justify-end" : ""}`}>
                   <span className="truncate">{c.name}</span>
                   {on && (sort.down ? <ArrowDown size={12} className="shrink-0" /> : <ArrowUp size={12} className="shrink-0" />)}
                 </button>

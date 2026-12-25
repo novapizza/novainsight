@@ -5,6 +5,7 @@ mod doctor;
 mod keys;
 mod map;
 mod past;
+mod settings;
 mod sql;
 mod vault;
 
@@ -26,6 +27,7 @@ fn main() {
             app.manage(map::Running::default());
             app.manage(doctor::Jobs::default());
             app.manage(sql::Databases::default());
+            app.manage(settings::Kept::open(dir.join("settings.json")));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -57,6 +59,8 @@ fn main() {
             sql::sql_schema,
             sql::sql_look_up,
             sql::sql_names,
+            settings::settings,
+            settings::save_settings,
             connections::connections,
             connections::save_connection,
             connections::delete_connection,

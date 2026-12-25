@@ -28,7 +28,7 @@ export interface Outcome {
 }
 
 export interface SqlError {
-  kind: "failed" | "readOnly" | "confirm" | "stopped";
+  kind: "failed" | "readOnly" | "confirm" | "stopped" | "timedOut" | "tooBig";
   message: string;
   help: string | null;
   /** In characters from 1, inside the statement that ran. */
@@ -61,6 +61,8 @@ export interface Schema {
   version: string;
   tables: Table[];
   links: Link[];
+  /** There are more tables or columns than these. */
+  more?: boolean;
 }
 
 export interface LookUp {

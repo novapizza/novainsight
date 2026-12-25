@@ -6,12 +6,13 @@ use nova_engine::sql::{Column, Event, LookUp, Outcome, Row, SqlError, Transactio
 use nova_engine::sqlserver::SqlServer;
 
 const URL: &str = "sqlserver://sa:Nova-dev-2026@127.0.0.1:11433/Billing?trustServerCertificate=true";
+const LIMIT: Duration = Duration::from_secs(60);
 
 /// The rows of the last result.
 async fn run(db: &SqlServer, sql: &str) -> Result<(Outcome, Vec<Row>), SqlError> {
     let mut rows = Vec::new();
     let o = db
-        .run(sql, false, |e| match e {
+        .run(sql, false, LIMIT, |e| match e {
             Event::Columns(_) => rows.clear(),
             Event::Rows(r) => rows.extend(r),
         })
@@ -69,7 +70,7 @@ async fn runs_batches() {
     let db = SqlServer::open(URL, false, false).await.unwrap();
     db.schema().await.unwrap();
     let mut columns: Vec<Column> = Vec::new();
-    db.run("select o.id, o.customer_id + 1 as n, c.name from dbo.orders o join dbo.customers c on c.id = o.customer_id where o.id = 5", false, |e| if let Event::Columns(c) = e { columns = c }).await.unwrap();
+    db.run("select o.id, o.customer_id + 1 as n, c.name from dbo.orders o join dbo.customers c on c.id = o.customer_id where o.id = 5", false, LIMIT, |e| if let Event::Columns(c) = e { columns = c }).await.unwrap();
     assert_eq!(columns.iter().map(|c| (c.name.as_str(), c.table.is_some(), c.num, c.numeric)).collect::<Vec<_>>(), [("id", true, Some(1), true), ("n", false, None, true), ("name", true, Some(2), false)]);
 
     let (o, rows) = run(&db, "declare @x int = 3; print 'hello'; select 1; select @x + 1").await.unwrap();
@@ -108,7 +109,7 @@ async fn read_only_and_production() {
     db.set_read_only(false).await.unwrap();
     assert_eq!(run(&db, "insert dbo.t_nova_ro values (1)").await.unwrap_err().kind, Trouble::Confirm);
     assert_eq!(count().await, "0");
-    assert_eq!(db.run("insert dbo.t_nova_ro values (1), (2)", true, |_| {}).await.unwrap().rows, 2);
+    assert_eq!(db.run("insert dbo.t_nova_ro values (1), (2)", true, LIMIT, |_| {}).await.unwrap().rows, 2);
     assert_eq!(run(&db, "begin tran").await.unwrap().0.transaction, Transaction::Open);
     assert_eq!(run(&db, "commit delete from dbo.t_nova_ro").await.unwrap_err().kind, Trouble::Confirm);
     assert!(db.set_read_only(true).await.is_err());
@@ -129,9 +130,9 @@ async fn keeps_track_of_transactions_and_stops() {
     let slow = tokio::spawn(async move { run(&other, "waitfor delay '00:00:30'").await.map(|_| ()) });
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!db.schema().await.unwrap().tables.is_empty(), "doesn't wait for the running query");
-    db.stop().await.unwrap();
+    db.stop();
     assert_eq!(tokio::time::timeout(Duration::from_secs(5), slow).await.unwrap().unwrap().unwrap_err().kind, Trouble::Stopped);
-    db.stop().await.unwrap();
+    db.stop();
     assert_eq!(first(&run(&db, "select 5").await.unwrap().1), "5");
 
     run(&db, "begin tran").await.unwrap();

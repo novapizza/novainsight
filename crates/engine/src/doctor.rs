@@ -118,7 +118,7 @@ pub struct Progress {
 impl From<MapError> for KeyError {
     fn from(e: MapError) -> Self {
         match e {
-            MapError::Address => KeyError::Address,
+            MapError::Address(e) => *e,
             MapError::Connect(e) | MapError::Scan(e) => KeyError::Redis(e),
         }
     }

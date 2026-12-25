@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use mssql_tds::connection::client_context::{ClientContext, TdsAuthenticationMethod};
 use mssql_tds::connection::tds_client::{ExecuteOptions, ResultSet, StatementResult, TdsClient};
@@ -29,7 +29,7 @@ use percent_encoding::percent_decode_str;
 use tokio::sync::Mutex;
 use url::Url;
 
-use crate::sql::{BATCH, Column, Event, LONG, LOOK_UP_LIMIT, Link, LookUp, MAX_BYTES, MAX_ROWS, Outcome, Row, Schema, SqlError, Table, TableColumn, Transaction, Trouble, cut};
+use crate::sql::{BATCH, Column, Engine, Event, LONG, LOOK_UP_LIMIT, Link, LookUp, MAX_BYTES, MAX_COLUMNS, MAX_ROWS, MAX_TABLES, Outcome, Row, Runner, Schema, SqlError, Table, TableColumn, Transaction, Trouble, cut, size};
 
 type Result<T> = std::result::Result<T, SqlError>;
 
@@ -61,15 +61,17 @@ pub(crate) struct Target {
     database: String,
     encryption: EncryptionSetting,
     trust: bool,
+    /// A file with the one certificate to accept.
+    certificate: Option<String>,
 }
 
-/// `sqlserver://user:password@host:1433/database?encrypt=&trustServerCertificate=&instance=`.
+/// `sqlserver://user:password@host:1433/database?encrypt=&trustServerCertificate=&serverCertificate=&instance=`.
 /// Without a user, it signs in as whoever is signed in to this computer.
 pub(crate) fn target(address: &str) -> std::result::Result<Target, String> {
     let url = Url::parse(address).map_err(|e| e.to_string())?;
     let plain = |t: &str| percent_decode_str(t).decode_utf8().map(|t| t.into_owned()).map_err(|_| "it holds characters that aren’t text".to_owned());
     let host = plain(url.host_str().filter(|h| !h.is_empty()).ok_or("the host is missing")?)?;
-    let (mut encryption, mut trust, mut instance) = (EncryptionSetting::On, false, None);
+    let (mut encryption, mut trust, mut instance, mut certificate) = (EncryptionSetting::On, false, None, None);
     for (k, v) in url.query_pairs() {
         let v = v.trim();
         match (k.to_lowercase().as_str(), v.to_lowercase().as_str()) {
@@ -78,6 +80,7 @@ pub(crate) fn target(address: &str) -> std::result::Result<Target, String> {
             ("encrypt", "false" | "no" | "optional") => encryption = EncryptionSetting::PreferOff,
             ("trustservercertificate", "true" | "yes") => trust = true,
             ("trustservercertificate", "false" | "no") => trust = false,
+            ("servercertificate", _) if !v.is_empty() => certificate = Some(v.to_owned()),
             ("instance", _) if !v.is_empty() => instance = Some(v.to_owned()),
             (k, v) => return Err(format!("{k}={v} isn’t known")),
         }
@@ -93,7 +96,7 @@ pub(crate) fn target(address: &str) -> std::result::Result<Target, String> {
         (_, port) => format!("tcp:{bare},{}", port.unwrap_or(1433)),
     };
     let some = |t: &str| if t.is_empty() { Ok(None) } else { plain(t).map(Some) };
-    Ok(Target { source, port, user: some(url.username())?, password: url.password().map(plain).transpose()?, database: plain(url.path().trim_matches('/'))?, encryption, trust, host })
+    Ok(Target { source, port, user: some(url.username())?, password: url.password().map(plain).transpose()?, database: plain(url.path().trim_matches('/'))?, encryption, trust, certificate, host })
 }
 
 /// Turns `Server=…;Database=…;User Id=…` into an address. None when it isn't one,
@@ -148,7 +151,7 @@ pub(crate) fn from_connection_string(text: &str) -> Option<String> {
         url.set_password(get(&["password", "pwd"])).ok()?;
     }
     url.set_path(get(&["database", "initial catalog"]).unwrap_or(""));
-    for (name, value) in [("encrypt", get(&["encrypt"])), ("trustServerCertificate", get(&["trustservercertificate", "trust server certificate"])), ("instance", instance)] {
+    for (name, value) in [("encrypt", get(&["encrypt"])), ("trustServerCertificate", get(&["trustservercertificate", "trust server certificate"])), ("serverCertificate", get(&["servercertificate", "server certificate"])), ("instance", instance)] {
         if let Some(v) = value {
             url.query_pairs_mut().append_pair(name, v);
         }
@@ -173,17 +176,27 @@ async fn connect(t: &Target) -> Result<TdsClient> {
     c.connect_retry_count = 0;
     c.encryption_options.mode = t.encryption;
     c.encryption_options.trust_server_certificate = t.trust;
+    if let Some(path) = &t.certificate {
+        crate::tls::read(path).map_err(|e| SqlError::new(Trouble::Failed, e))?;
+        c.encryption_options.server_certificate = Some(path.into());
+    }
     let mut client = TdsConnectionProvider {}.create_client(c, &t.source, None).await.map_err(|e| {
         let tls = matches!(e, Error::TlsError(_) | Error::TlsHandshakeError { .. }) || e.to_string().to_lowercase().contains("certificate");
         let mut e = SqlError::from(e);
         if tls && !t.trust {
-            e.help = Some("If this server has no certificate your computer trusts, add ?trustServerCertificate=true to the address. The connection is then encrypted, but nobody checks that it’s the right server.".into());
+            e.help = Some("If this server has no certificate your computer trusts, add ?serverCertificate= and the path of its certificate to the address. Or add ?trustServerCertificate=true: the connection is then encrypted, but nobody checks that it’s the right server.".into());
         }
         e
     })?;
     // Long values stop just past where they would be cut.
     fetch(&mut client, format!("set textsize {}", LONG * 2 + 2), &[], None).await?;
     Ok(client)
+}
+
+fn notices(client: &mut TdsClient, list: &mut Vec<String>) {
+    // These two only say that the database or language changed.
+    let new = client.take_info_messages().into_iter().filter(|m| !matches!(m.number, 5701 | 5703));
+    list.extend(new.take(100 - list.len().min(100)).map(|m| m.message));
 }
 
 /// Runs something of our own and returns its rows. Values are `@p0`, `@p1` and so on.
@@ -213,7 +226,8 @@ async fn fetch(client: &mut TdsClient, sql: String, values: &[String], timeout: 
 }
 
 struct Session {
-    client: TdsClient,
+    /// None once it had to be abandoned.
+    client: Option<TdsClient>,
     transaction: Transaction,
 }
 
@@ -227,9 +241,32 @@ pub struct SqlServer {
     main: Mutex<Session>,
     /// Stops what runs on `main`.
     cancel: std::sync::Mutex<Option<Arc<CancelHandle>>>,
-    stopped: AtomicBool,
+    runner: Runner,
     side: Mutex<Option<TdsClient>>,
     schema: std::sync::Mutex<Arc<Schema>>,
+}
+
+impl Engine for SqlServer {
+    fn runner(&self) -> &Runner {
+        &self.runner
+    }
+
+    async fn attempt(&self, sql: &str, confirmed: bool, on: impl FnMut(Event) + Send) -> Result<Outcome> {
+        self.attempt(sql, confirmed, on).await
+    }
+
+    async fn cancel(&self) {
+        if let Some(c) = &*self.cancel.lock().unwrap() {
+            c.cancel();
+        }
+    }
+
+    /// The driver waits for the server's word that it stopped.
+    async fn settle(&self) {}
+
+    async fn abandon(&self) {
+        *self.main.lock().await = Session { client: None, transaction: Transaction::None };
+    }
 }
 
 impl SqlServer {
@@ -244,9 +281,9 @@ impl SqlServer {
             target,
             production,
             read_only: read_only.into(),
-            main: Session { client, transaction: Transaction::None }.into(),
+            main: Session { client: Some(client), transaction: Transaction::None }.into(),
             cancel: std::sync::Mutex::default(),
-            stopped: false.into(),
+            runner: Runner::default(),
             side: Mutex::default(),
             schema: std::sync::Mutex::default(),
         })
@@ -255,7 +292,7 @@ impl SqlServer {
     /// Refuses while a transaction is open: it could go on writing.
     pub async fn set_read_only(&self, on: bool) -> Result<()> {
         let s = self.main.lock().await;
-        if on && s.transaction != Transaction::None && !s.client.is_connection_dead() {
+        if on && s.transaction != Transaction::None && !s.client.as_ref().is_none_or(TdsClient::is_connection_dead) {
             return Err(SqlError::new(Trouble::Failed, "A transaction is open. Commit it or roll it back first."));
         }
         self.read_only.store(on, Ordering::Relaxed);
@@ -263,26 +300,27 @@ impl SqlServer {
     }
 
     /// Stops the running query, if there is one.
-    pub async fn stop(&self) -> Result<()> {
-        if let Some(c) = &*self.cancel.lock().unwrap() {
-            self.stopped.store(true, Ordering::Relaxed);
-            c.cancel();
-        }
-        Ok(())
+    pub fn stop(&self) {
+        self.runner.stop();
     }
 
     /// Runs one batch. Rows arrive through `on` while it runs. When it returns
     /// several results, each starts with its own columns.
-    pub async fn run(&self, sql: &str, confirmed: bool, on: impl FnMut(Event) + Send) -> Result<Outcome> {
-        let mut s = self.main.lock().await;
-        if s.client.is_connection_dead() {
+    pub async fn run(&self, sql: &str, confirmed: bool, limit: Duration, on: impl FnMut(Event) + Send) -> Result<Outcome> {
+        crate::sql::run(self, sql, confirmed, limit, on).await
+    }
+
+    async fn attempt(&self, sql: &str, confirmed: bool, on: impl FnMut(Event) + Send) -> Result<Outcome> {
+        let s = &mut *self.main.lock().await;
+        if s.client.as_ref().is_none_or(TdsClient::is_connection_dead) {
             let lost = s.transaction != Transaction::None;
-            s.client = connect(&self.target).await?;
+            s.client = Some(connect(&self.target).await?);
             s.transaction = Transaction::None;
             if lost {
                 return Err(SqlError::new(Trouble::Failed, "The connection was lost, and the open transaction with it. Nothing from that transaction was kept."));
             }
         }
+        let client = s.client.as_mut().expect("just connected");
         let words = words(sql);
         let reads = words.as_deref().is_some_and(only_reads);
         let read_only = self.read_only.load(Ordering::Relaxed);
@@ -293,19 +331,24 @@ impl SqlServer {
             return Err(SqlError { transaction: s.transaction, ..SqlError::new(Trouble::Confirm, "This may write to production.") });
         }
         let cancel = Arc::new(CancelHandle::new());
-        self.stopped.store(false, Ordering::Relaxed);
         *self.cancel.lock().unwrap() = Some(cancel.clone());
-        let sources = if reads { self.sources(&mut s.client, sql).await } else { Vec::new() };
-        if read_only {
-            fetch(&mut s.client, "begin tran".into(), &[], None).await?;
+        let sources = if reads { self.sources(client, sql).await } else { Vec::new() };
+        // Also on production, for what wasn't confirmed: should a write look like
+        // a read to this file, it's undone.
+        let undo = reads && (read_only || self.production && !confirmed && s.transaction == Transaction::None);
+        if undo {
+            fetch(client, "begin tran".into(), &[], None).await?;
         }
-        let r = self.stream(&mut s.client, sql, reads, &sources, &cancel, on).await;
+        let r = match self.runner.go_on() {
+            Ok(()) => self.stream(client, sql, reads, &sources, &cancel, on).await,
+            Err(_) => Err(Error::OperationCancelledError("stopped".into())),
+        };
         *self.cancel.lock().unwrap() = None;
-        if read_only && !s.client.is_connection_dead() {
-            fetch(&mut s.client, "if @@trancount > 0 rollback".into(), &[], None).await?;
+        if undo && !client.is_connection_dead() {
+            fetch(client, "if @@trancount > 0 rollback".into(), &[], None).await?;
         }
-        if !s.client.is_connection_dead() {
-            let state = fetch(&mut s.client, "select @@trancount, xact_state()".into(), &[], None).await.unwrap_or_default();
+        if !client.is_connection_dead() {
+            let state = fetch(client, "select @@trancount, xact_state()".into(), &[], None).await.unwrap_or_default();
             s.transaction = match state.first().map(Vec::as_slice) {
                 Some([_, Some(x)]) if x == "-1" => Transaction::Failed,
                 Some([Some(n), _]) if n != "0" => Transaction::Open,
@@ -316,11 +359,7 @@ impl SqlServer {
             Ok(o) => Ok(Outcome { transaction: s.transaction, ..o }),
             Err(e) => {
                 let position = if let Error::SqlServerError { diagnostics } = &e { diagnostics.errors.first().filter(|e| e.proc_name.as_ref().is_none_or(String::is_empty)).and_then(|e| position(sql, e.line_number?, &e.message)) } else { None };
-                let mut out = SqlError { transaction: s.transaction, position, ..SqlError::from(e) };
-                if self.stopped.load(Ordering::Relaxed) {
-                    (out.kind, out.message) = (Trouble::Stopped, "Stopped.".into());
-                }
-                Err(out)
+                Err(SqlError { transaction: s.transaction, position, ..SqlError::from(e) })
             }
         }
     }
@@ -331,7 +370,7 @@ impl SqlServer {
         let sql = if sql.to_lowercase().contains("merge") { format!("{sql}\n;") } else { sql.to_owned() };
         let mut at = client.execute(sql, ExecuteOptions { cancel: Some(cancel), ..ExecuteOptions::default() }).await?;
         let mut out = Outcome::default();
-        let (mut results, mut changed) = (0, 0);
+        let (mut results, mut changed, mut bytes) = (0, 0, 0);
         'batch: loop {
             match at {
                 StatementResult::End => break,
@@ -346,7 +385,7 @@ impl SqlServer {
                         Column { name: m.column_name.clone(), kind: format!("{:?}", m.data_type).to_lowercase(), numeric: numeric(m.data_type), table, num }
                     });
                     on(Event::Columns(columns.collect()));
-                    let (mut batch, mut bytes): (Vec<Row>, usize) = (Vec::new(), 0);
+                    let mut batch: Vec<Row> = Vec::new();
                     while let Some(r) = client.next_row().await? {
                         if out.truncated {
                             continue;
@@ -361,7 +400,7 @@ impl SqlServer {
                             continue;
                         }
                         let row: Row = r.iter().map(|v| text(v).map(|v| cut(&v, &mut out.cut))).collect();
-                        bytes += row.iter().flatten().map(String::len).sum::<usize>();
+                        bytes += size(&row);
                         out.rows += 1;
                         batch.push(row);
                         // The first rows go out right away.
@@ -374,10 +413,11 @@ impl SqlServer {
                     }
                 }
             }
+            // Taken as they come, or a loop that prints would pile them up.
+            notices(client, &mut out.notices);
             at = client.advance().await?;
         }
-        // These two only say that the database or language changed.
-        out.notices = client.take_info_messages().into_iter().filter(|m| !matches!(m.number, 5701 | 5703)).take(100).map(|m| m.message).collect();
+        notices(client, &mut out.notices);
         if results > 1 {
             out.notices.push(format!("This returned {results} results. Only the last one is shown."));
         }
@@ -432,10 +472,10 @@ impl SqlServer {
     /// Tables, views and foreign keys this user may see.
     pub async fn schema(&self) -> Result<Arc<Schema>> {
         // The first column says what each row is about.
-        const SQL: &str = "
-select 't', o.object_id, s.name, o.name, rtrim(o.type), (select sum(p.rows) from sys.partitions p where p.object_id = o.object_id and p.index_id in (0, 1)), null
+        let sql = format!("
+select top ({}) 't', o.object_id, s.name, o.name, rtrim(o.type), (select sum(p.rows) from sys.partitions p where p.object_id = o.object_id and p.index_id in (0, 1)), null
 from sys.objects o join sys.schemas s on s.schema_id = o.schema_id where o.type in ('U', 'V') and o.is_ms_shipped = 0 order by s.name, o.name;
-select 'c', c.object_id, c.column_id, c.name,
+select top ({}) 'c', c.object_id, c.column_id, c.name,
   coalesce(t.name, type_name(c.user_type_id)) + case
     when t.name in ('varchar', 'char', 'varbinary', 'binary') then '(' + iif(c.max_length = -1, 'max', cast(c.max_length as varchar(10))) + ')'
     when t.name in ('nvarchar', 'nchar') then '(' + iif(c.max_length = -1, 'max', cast(c.max_length / 2 as varchar(10))) + ')'
@@ -452,11 +492,12 @@ select 'f', f.object_id, f.parent_object_id, k.parent_column_id, f.referenced_ob
       = (select count(*) from sys.index_columns ic join sys.foreign_key_columns n on n.constraint_object_id = f.object_id and n.parent_column_id = ic.column_id
          where ic.object_id = i.object_id and ic.index_id = i.index_id and ic.key_ordinal between 1 and (select count(*) from sys.foreign_key_columns m where m.constraint_object_id = f.object_id))), 1, 0)
 from sys.foreign_keys f join sys.foreign_key_columns k on k.constraint_object_id = f.object_id order by f.name, f.object_id, k.constraint_column_id;
-select 'v', cast(serverproperty('ProductVersion') as nvarchar(40)), null, null, null, null, null;";
-        let rows = self.look(SQL.into(), &[]).await?;
+select 'v', cast(serverproperty('ProductVersion') as nvarchar(40)), null, null, null, null, null;", MAX_TABLES + 1, MAX_COLUMNS + 1);
+        let rows = self.look(sql, &[]).await?;
         let mut schema = Schema::default();
         let mut at: HashMap<u32, usize> = HashMap::new();
         let mut last_link = String::new();
+        let mut columns = 0;
         for r in &rows {
             let s = |i: usize| r[i].clone().unwrap_or_default();
             let id = |i: usize| s(i).parse::<u32>().unwrap_or(0);
@@ -468,6 +509,7 @@ select 'v', cast(serverproperty('ProductVersion') as nvarchar(40)), null, null, 
                     schema.tables.push(Table { id: id(1), schema: s(2), name: s(3), kind, rows: s(5).parse().ok().filter(|_| kind == "table"), columns: Vec::new(), key: Vec::new() });
                 }
                 "c" => {
+                    columns += 1;
                     if let Some(t) = at.get(&id(1)) {
                         schema.tables[*t].columns.push(TableColumn { num: num(2), name: s(3), kind: s(4) });
                     }
@@ -489,6 +531,7 @@ select 'v', cast(serverproperty('ProductVersion') as nvarchar(40)), null, null, 
                 _ => schema.version = s(1),
             }
         }
+        schema.more = schema.tables.len() > MAX_TABLES || columns > MAX_COLUMNS;
         schema.links.retain(|l| at.contains_key(&l.from) && at.contains_key(&l.to));
         let schema = Arc::new(schema);
         *self.schema.lock().unwrap() = schema.clone();
@@ -635,10 +678,11 @@ fn words(sql: &str) -> Option<Vec<String>> {
 /// Reserved words that start, or are part of, something that isn't just reading.
 const WRITES: &[&str] = &[
     "insert", "update", "delete", "merge", "into", "create", "alter", "drop", "truncate", "exec", "execute", "grant", "revoke", "deny", "backup", "restore", "begin", "commit", "rollback", "save", "set", "use", "kill", "shutdown", "dbcc", "bulk", "reconfigure", "checkpoint", "writetext",
-    "updatetext", "openquery", "openrowset", "opendatasource", "revert", "setuser", "raiserror", "dump", "load",
+    "updatetext", "openquery", "openrowset", "opendatasource", "revert", "setuser", "raiserror", "dump", "load", "add", "receive",
 ];
-/// The same, but these can also be names. They only count where a statement starts.
-const STARTS: &[&str] = &["enable", "disable", "receive", "send", "get", "move", "end", "add", "rename", "copy", "throw"];
+/// The same, but these can also be names. With the word behind them they're a
+/// statement, and T-SQL needs no semicolon in front of one.
+const PAIRS: &[(&str, &str)] = &[("enable", "trigger"), ("disable", "trigger"), ("end", "conversation"), ("move", "conversation"), ("get", "conversation"), ("send", "on"), ("rename", "object")];
 
 /// Whether a batch is certain to only read.
 fn only_reads(words: &[String]) -> bool {
@@ -651,7 +695,7 @@ fn only_reads(words: &[String]) -> bool {
         let w = w.as_str();
         // `inner merge join` and `option (merge union)` are hints.
         (WRITES.contains(&w) && !(w == "merge" && matches!(at(i + 1), "join" | "union")))
-            || (STARTS.contains(&w) && i > 0 && at(i - 1) == ";")
+            || PAIRS.contains(&(w, at(i + 1)))
             // Takes a number from a sequence, for good.
             || (w == "next" && at(i + 1) == "value")
     })
@@ -785,6 +829,7 @@ mod tests {
             "select dateadd(day, 1, getdate()) as [set], end_date, updated from t",
             "select t1.last_update, [t].updated, db..updates.created, 1.5e3 from db..updates",
             "select case when 1 = 1 then 2 end; select 3",
+            "select enable, [disable], move from t",
         ] {
             assert!(reads(sql), "{sql}");
         }
@@ -817,6 +862,12 @@ mod tests {
             "select * from openrowset(bulk 'c:\\x', single_clob) x",
             "select next value for seq",
             "select 1; disable trigger t on x",
+            "select 1 as a disable trigger t on x",
+            "select 1 as a enable /* x */ trigger t on x",
+            "select 1 as a add signature to p by certificate c",
+            "select 1 as a end conversation @h",
+            "select 1 as a receive * from q",
+            "select 1 as a send on conversation @h ('x')",
             "select 1; receive top (1) * from q",
             "declare @t table (n int); insert @t values (1)",
             "SELECT 1 COMMIT DELETE FROM t",

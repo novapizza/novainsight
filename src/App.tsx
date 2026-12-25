@@ -1,4 +1,4 @@
-import { ChevronLeft, Moon, Pencil, Plus, RefreshCw, Sun, TriangleAlert } from "lucide-react";
+import { ChevronLeft, Moon, Pencil, Plus, RefreshCw, Search, Settings as Gear, Sun, TriangleAlert } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import { type Connection, keysApi, type KeyNode, localServers, scanMap, type Server, type Snapshot } from "./api";
 import { dominant, LEGEND, type Mode, typeLabel } from "./colours";
@@ -7,11 +7,17 @@ import { ConnectionDialog } from "./ConnectionDialog";
 import { Doctor } from "./Doctor";
 import { prefixPattern } from "./edits";
 import { bytes, count, percent } from "./format";
+import { Jump } from "./Jump";
+import type { Target } from "./search";
 import { KeyMap, type Path, type Size } from "./KeyMap";
 import { Keys } from "./Keys";
 import { Logo } from "./Logo";
 import { BUTTON, Confirm, ICON_BUTTON, type Message, ROW, Segments, Toast } from "./parts";
-import { Query } from "./Query";
+import { Query, type Wish } from "./Query";
+import { type Settings, settingsApi } from "./settings";
+import { SettingsDialog } from "./SettingsDialog";
+
+const jumpKey = /mac/i.test(navigator.userAgent) ? "⌘K" : "Ctrl K";
 
 const find = (root: KeyNode, path: Path) => path.reduce<KeyNode | undefined>((n, p) => n?.children.find((c) => c.name === p), root);
 
@@ -102,8 +108,11 @@ export function App() {
   /** Where the Query screen puts its tables. */
   const [sidebar, setSidebar] = useState<HTMLElement | null>(null);
   const [inTransaction, setInTransaction] = useState(false);
-  /** Where the user wants to go while a transaction is open. */
-  const [leaving, setLeaving] = useState<Connection | null>(null);
+  /** Where the user wants to go while a transaction is open, and what to do there. */
+  const [leaving, setLeaving] = useState<{ to: Connection; then?: () => void } | null>(null);
+  const [jumping, setJumping] = useState(false);
+  const [wish, setWish] = useState<Wish | null>(null);
+  const [settings, setSettings] = useState<Settings | null>(null);
   const redis = current?.engine === "redis" ? current : null;
   const sql = current && current.engine !== "redis" ? current : null;
   const closeMessage = useCallback(() => setMessage(null), []);
@@ -147,6 +156,18 @@ export function App() {
     if (screen === "doctor" && server) setExamined(server.id);
   }, [screen, server]);
 
+  useEffect(() => {
+    const on = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey || e.key.toLowerCase() !== "k") return;
+      // Before the editor, which has its own use for it.
+      e.preventDefault();
+      e.stopPropagation();
+      if (!document.querySelector("dialog[open]")) setJumping(true);
+    };
+    window.addEventListener("keydown", on, true);
+    return () => window.removeEventListener("keydown", on, true);
+  }, []);
+
   const lock = (on: boolean) => {
     if (server) keysApi.setReadOnly(server.id, on).then(() => setReadOnly(on), (e) => setMessage({ kind: "error", text: "Couldn’t change that", reason: String(e) }));
   };
@@ -156,9 +177,9 @@ export function App() {
     setScreen("keys");
   };
 
-  const open = (c: Connection, sure = false) => {
+  const open = (c: Connection, sure = false, then?: () => void) => {
     // Leaving closes the connection, and the transaction with it.
-    if (inTransaction && !sure) return c === current ? undefined : setLeaving(c);
+    if (inTransaction && !sure) return c === current ? then?.() : setLeaving({ to: c, then });
     if (c !== current) {
       setSearch("");
       setOpenKey(null);
@@ -169,6 +190,21 @@ export function App() {
     setSelected([]);
     setCurrent(c);
     setRun((n) => n + 1);
+    then?.();
+  };
+  const openSettings = () => settingsApi.get().then(setSettings, (e) => setMessage({ kind: "error", text: "Couldn’t read the settings", reason: String(e) }));
+  const go = (t: Target) => {
+    setJumping(false);
+    if (!("connection" in t)) return t.to === "add" ? setEditing("new") : t.to === "settings" ? void openSettings() : setLight(!light);
+    const then = () => {
+      if (t.to === "table") setWish({ n: Date.now(), url: t.connection.url, table: t.table });
+      else if (t.to === "query") setWish({ n: Date.now(), url: t.connection.url, sql: t.sql });
+      else if (t.to === "key") browse(t.key, t.key);
+      else if (t.to !== "connection") setScreen(t.to);
+    };
+    // What's open already stays as it is.
+    if (t.connection === current) then();
+    else open(t.connection, false, then);
   };
   const onSaved = (s: Saved) => {
     const c = asConnection(s);
@@ -196,7 +232,7 @@ export function App() {
   const picked = shot && find(shot.root, selected) ? selected : [];
   const node = shot && find(shot.root, picked);
   const legend = LEGEND[mode].filter((_, i) => mode !== "types" || (shot?.root.types[i] ?? 0) > 0);
-  const servers = [...saved, ...localServers];
+  const servers = useMemo(() => [...saved, ...localServers], [saved]);
 
   return (
     <div className="flex h-full flex-col">
@@ -204,6 +240,8 @@ export function App() {
         <Logo />
         <h1 className="mr-8 text-[21px] font-extrabold text-fg">NovaInsight</h1>
         <nav aria-label="Screens" className="mr-auto">{!sql && <Segments label="Screen" hideLabel value={screen} onPick={setScreen} options={[["map", "Map"], ["keys", "Keys"], ["doctor", "Doctor"]]} />}</nav>
+        <button className={BUTTON} onClick={() => setJumping(true)}><Search size={16} /> Jump to a table, key or command <kbd className="rounded-md border border-line px-1.5 py-0.5 font-sans text-[10px]">{jumpKey}</kbd></button>
+        <button className={ICON_BUTTON} aria-label="Settings" onClick={() => void openSettings()}><Gear size={16} /></button>
         <button className={ICON_BUTTON} aria-label={light ? "Switch to dark" : "Switch to light"} onClick={() => setLight(!light)}>
           {light ? <Sun size={16} /> : <Moon size={16} />}
         </button>
@@ -236,7 +274,7 @@ export function App() {
             </button>
           ))}
         </nav>
-        {sql && <Query key={`${sql.url} ${run}`} connection={sql} sidebar={sidebar} onTransaction={setInTransaction} say={setMessage} />}
+        {sql && <Query key={`${sql.url} ${run}`} connection={sql} wish={wish?.url === sql.url ? wish : null} sidebar={sidebar} onTransaction={setInTransaction} say={setMessage} />}
         {server && current && examined === server.id && <Doctor key={server.id} server={server} env={current.env} readOnly={readOnly} onReadOnly={lock} hidden={screen !== "doctor"} onBrowse={browse} say={setMessage} />}
         {!sql && (screen === "keys" || (screen === "doctor" && !server)) && (
           <main className="flex min-w-0 flex-1">
@@ -311,8 +349,10 @@ export function App() {
       </div>
       <footer className="h-[15px] shrink-0 border-t border-line bg-elevated text-center text-[8px] leading-[14px] text-fg-faint">Go on, look inside</footer>
       {editing && <ConnectionDialog old={editing === "new" ? undefined : editing} onSaved={onSaved} onDeleted={() => editing !== "new" && onDeleted(editing.id)} onCancel={() => setEditing(null)} />}
+      {jumping && <Jump connections={servers} current={current} server={redis && server} onGo={go} onClose={() => setJumping(false)} />}
+      {settings && <SettingsDialog now={settings} onSaved={() => (setSettings(null), setMessage({ kind: "done", text: "Settings saved" }))} onCancel={() => setSettings(null)} />}
       {leaving && (
-        <Confirm title="Leave the open transaction?" action="Roll back and leave" onCancel={() => setLeaving(null)} onConfirm={() => (setLeaving(null), open(leaving, true))}>
+        <Confirm title="Leave the open transaction?" action="Roll back and leave" onCancel={() => setLeaving(null)} onConfirm={() => (setLeaving(null), open(leaving.to, true, leaving.then))}>
           <p className="font-normal">Leaving <span className="font-medium text-fg">{current?.name}</span> rolls back what this transaction changed. Commit it first to keep the changes.</p>
         </Confirm>
       )}

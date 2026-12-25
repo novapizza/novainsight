@@ -1,25 +1,49 @@
-import { Play, RefreshCw, Square, Table2 } from "lucide-react";
+import { Copy, Play, RefreshCw, Square, Table2 } from "lucide-react";
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { Connection, Server } from "./api";
 import { Editor, type EditorHandle, runKey } from "./Editor";
 import { count } from "./format";
-import { Grid } from "./Grid";
-import { ACCENT_BUTTON, BUTTON, Confirm, FIELD, type Message, ReadOnly, ROW } from "./parts";
-import { firstRows, nameColumn, offsetOf, outcomeText, startAt, type Step, ways } from "./sql";
+import { Grid, type Sort } from "./Grid";
+import { known, remember } from "./search";
+import { ACCENT_BUTTON, BUTTON, Confirm, FIELD, ICON_BUTTON, type Message, ReadOnly, ROW, Segments } from "./parts";
+import { Raw } from "./Raw";
+import { arrange, firstRows, nameColumn, offsetOf, outcomeText, startAt, type Step, tabbed, ways } from "./sql";
 import { type Column, type Row, type Schema, sqlApi, type SqlError, type Table, type Transaction } from "./sqlApi";
 import { Trail } from "./Trail";
 
 /** What's written for each connection, until the app closes. */
 const drafts = new Map<string, string>();
 
+/** The sidebar lists this many tables per schema. Search finds the others. */
+const LISTED = 500;
+
 interface Result {
   columns: Column[];
   rows: Row[];
 }
 
+/** Something to open here. A new `n` makes it a new wish. */
+export interface Wish {
+  n: number;
+  url: string;
+  table?: number;
+  sql?: string;
+}
+
+/** How long it's been running. */
+function Running() {
+  const [seconds, setSeconds] = useState(0);
+  useEffect(() => {
+    const t = setInterval(() => setSeconds((s) => s + 1), 1000);
+    return () => clearInterval(t);
+  }, []);
+  return <>Running{seconds > 1 ? `, ${seconds} s` : "…"}</>;
+}
+
 interface Props {
   connection: Connection;
+  wish: Wish | null;
   /** Where in the sidebar the tables go. */
   sidebar: HTMLElement | null;
   onTransaction: (open: boolean) => void;
@@ -28,7 +52,7 @@ interface Props {
 
 const asError = (e: unknown): SqlError => (typeof e === "object" && e && "message" in e ? { help: null, position: null, transaction: "none", kind: "failed", ...(e as { message: string }) } : { kind: "failed", message: String(e), help: null, position: null, transaction: "none" });
 
-export function Query({ connection, sidebar, onTransaction, say }: Props) {
+export function Query({ connection, wish, sidebar, onTransaction, say }: Props) {
   const production = connection.env === "Production";
   const [db, setDb] = useState<Server | null>(null);
   const [schema, setSchema] = useState<Schema | null>(null);
@@ -43,6 +67,9 @@ export function Query({ connection, sidebar, onTransaction, say }: Props) {
   const [asking, setAsking] = useState<{ sql: string; from: number | null } | null>(null);
   const [filter, setFilter] = useState("");
   const slowFilter = useDeferredValue(filter);
+  const [sort, setSort] = useState<Sort>(null);
+  const [view, setView] = useState<"grid" | "raw">(() => (localStorage.getItem("results") === "raw" ? "raw" : "grid"));
+  const [stopping, setStopping] = useState(false);
   const [trail, setTrail] = useState<{ steps: Step[]; row: number } | null>(null);
   const [names, setNames] = useState<Record<string, string | null>>({});
   const editor = useRef<EditorHandle>(null);
@@ -51,7 +78,7 @@ export function Query({ connection, sidebar, onTransaction, say }: Props) {
   /** The last query a click on a table wrote. */
   const written = useRef("");
 
-  const load = useCallback((id: number) => sqlApi.schema(id).then(setSchema, (e) => say({ kind: "error", text: "Couldn’t read the tables", reason: String(e) })), [say]);
+  const load = useCallback((id: number) => sqlApi.schema(id).then((s) => (known.set(connection.url, s), setSchema(s)), (e) => say({ kind: "error", text: "Couldn’t read the tables", reason: String(e) })), [say, connection.url]);
 
   useEffect(() => {
     let live = true;
@@ -79,7 +106,8 @@ export function Query({ connection, sidebar, onTransaction, say }: Props) {
     const mine = ++run.current;
     let got: Result | null = null;
     setRunning(true);
-    setStatus("Running…");
+    setStopping(false);
+    setStatus("");
     setError(null);
     setNotices([]);
     sqlApi.run(db.id, what.sql, confirmed, (e) => {
@@ -88,6 +116,7 @@ export function Query({ connection, sidebar, onTransaction, say }: Props) {
         got = { columns: e.data, rows: [] };
         setTrail(null);
         setFilter("");
+        setSort(null);
         setNames({});
         asked.current.clear();
       } else if (got) got = { ...got, rows: got.rows.concat(e.data) };
@@ -100,6 +129,7 @@ export function Query({ connection, sidebar, onTransaction, say }: Props) {
       setStatus(outcomeText(what.sql, o, o.hasColumns));
       setNotices([...o.notices, ...(o.cut ? ["Values over 64 KB were cut."] : [])]);
       setTransaction(o.transaction);
+      if (what.from !== null) remember(connection.url, what.sql, o.elapsedMs, o.rows);
       if (/\b(create|alter|drop|comment|rollback|sp_rename)\b/i.test(what.sql)) void load(db.id);
     }, (raw) => {
       if (mine !== run.current) return;
@@ -108,7 +138,10 @@ export function Query({ connection, sidebar, onTransaction, say }: Props) {
       setStatus("");
       setTransaction(e.transaction);
       if (e.kind === "confirm") return setAsking(what);
-      if (e.kind === "stopped") return setStatus("Stopped");
+      // What came in so far stays. Without any, "No rows" would be a guess.
+      if ((e.kind === "stopped" || e.kind === "timedOut" || e.kind === "tooBig") && !got?.rows.length) setResult(null);
+      if (e.kind === "stopped") return setStatus("Stopped"), setNotices(e.help ? [e.help] : []);
+      if (e.kind === "timedOut" || e.kind === "tooBig") return setStatus("Stopped"), setError(e.kind === "timedOut" ? { ...e, help: [e.help, "If this query needs longer, raise the limit in Settings."].filter(Boolean).join(" ") } : e);
       setResult(null);
       setTrail(null);
       setError(e);
@@ -116,7 +149,9 @@ export function Query({ connection, sidebar, onTransaction, say }: Props) {
     });
   };
   const stop = () => {
-    if (db && running) sqlApi.stop(db.id).catch((e) => say({ kind: "error", text: "Couldn’t stop it", reason: String(e) }));
+    if (!db || !running) return;
+    setStopping(true);
+    sqlApi.stop(db.id).catch((e) => say({ kind: "error", text: "Couldn’t stop it", reason: String(e) }));
   };
   const openTable = (t: Table) => {
     if (!db || running || !editor.current) return;
@@ -125,8 +160,18 @@ export function Query({ connection, sidebar, onTransaction, say }: Props) {
     written.current = sql;
     start(put);
   };
+  const granted = useRef(0);
+  useEffect(() => {
+    if (!wish || !db || !schema || running || granted.current === wish.n) return;
+    granted.current = wish.n;
+    if (wish.sql !== undefined) return void editor.current?.put(wish.sql, written.current);
+    const t = schema.tables.find((x) => x.id === wish.table);
+    if (t) openTable(t);
+    else say({ kind: "error", text: "This table is gone", reason: "Refresh the tables to see what’s there now." });
+  }, [wish, db, schema, running]);
   const copy = useCallback((text: string, done: string) => navigator.clipboard.writeText(text).then(() => say({ kind: "done", text: done }), (e) => say({ kind: "error", text: "Couldn’t copy", reason: String(e) })), [say]);
 
+  const order = useMemo(() => (result ? arrange(result.rows, result.columns, slowFilter, sort) : []), [result, slowFilter, sort]);
   const lead = useMemo(() => (result && schema ? ways(result.columns, schema) : []), [result?.columns, schema]);
   const linked = useMemo(() => lead.map(Boolean), [lead]);
   /** For columns that point at other rows: the column with their names. */
@@ -169,23 +214,25 @@ export function Query({ connection, sidebar, onTransaction, say }: Props) {
                 <h2 className="truncate font-semibold text-fg">Tables in {g}</h2>
                 {i === 0 && <button aria-label="Refresh tables" className="hover:text-fg" onClick={() => db && void load(db.id)}><RefreshCw size={14} /></button>}
               </div>
-              {schema.tables.filter((t) => t.schema === g).map((t) => (
+              {schema.tables.filter((t) => t.schema === g).slice(0, LISTED).map((t) => (
                 <button key={t.id} onClick={() => openTable(t)} className={`${ROW} h-7 hover:bg-toolbar-hover`}>
                   <Table2 size={14} className="shrink-0" />
                   <span className="min-w-0 flex-1 truncate">{t.name}</span>
                   <span className="text-[10px] tabular-nums">{t.kind === "view" ? "view" : t.rows === null ? "" : count(t.rows)}</span>
                 </button>
               ))}
+              {schema.tables.filter((t) => t.schema === g).length > LISTED && <p className="px-2.5 py-1 text-[11px]">And {count(schema.tables.filter((t) => t.schema === g).length - LISTED)} more. Jump to one by name.</p>}
             </div>
           ))}
+          {schema.more && <p className="px-2.5 pt-3.5 text-[11px] text-warning-text">This database is very big. Some tables or columns aren’t listed.</p>}
           {!schema.tables.length && <p className="px-2.5 pt-3.5">This database has no tables you can see.</p>}
         </>,
         sidebar,
       )}
       <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2.5 border-b border-line bg-toolbar p-2.5">
-        {running ? <button className={BUTTON} onClick={stop}><Square size={16} /> Stop</button> : <button className={ACCENT_BUTTON} disabled={!db} onClick={() => start(editor.current?.chosen() ?? null)}><Play size={16} /> Run</button>}
+        {running ? <button className={BUTTON} disabled={stopping} onClick={stop}><Square size={16} /> Stop</button> : <button className={ACCENT_BUTTON} disabled={!db} onClick={() => start(editor.current?.chosen() ?? null)}><Play size={16} /> Run</button>}
         <kbd className="rounded-md border border-line px-1.5 py-0.5 font-sans text-[10px]">{running ? "Esc" : runKey}</kbd>
-        <span role="status" className="text-fg tabular-nums">{failed ? "" : db ? status : "Connecting…"}</span>
+        <span role="status" className="text-fg tabular-nums">{failed ? "" : !db ? "Connecting…" : stopping && running ? "Stopping…" : running ? <Running /> : status}</span>
         {transaction !== "none" && (
           <span className="flex items-center gap-2">
             <span className="text-warning-text">{transaction === "open" ? "Transaction open" : "Transaction failed"}</span>
@@ -195,6 +242,8 @@ export function Query({ connection, sidebar, onTransaction, say }: Props) {
         )}
         <div className="ml-auto flex items-center gap-3">
           {result && result.rows.length > 0 && <input aria-label="Filter rows" value={filter} onChange={(e) => setFilter(e.target.value)} placeholder="Filter these rows" spellCheck={false} className={`${FIELD} h-8 w-[220px]`} />}
+          {result && result.columns.length > 0 && <Segments label="Show results as" hideLabel value={view} onPick={(v) => (setView(v), localStorage.setItem("results", v))} options={[["grid", "Grid"], ["raw", "Raw"]]} />}
+          {result && order.length > 0 && <button className={ICON_BUTTON} aria-label="Copy rows" disabled={running} onClick={() => void copy(tabbed(result.columns, result.rows, order), `${order.length.toLocaleString("en-US")} ${order.length === 1 ? "row" : "rows"} copied`)}><Copy size={16} /></button>}
           {production && db && <ReadOnly on={readOnly} onChange={lock} what="You’ll confirm each statement that writes." />}
         </div>
       </div>
@@ -210,15 +259,19 @@ export function Query({ connection, sidebar, onTransaction, say }: Props) {
             </div>
           )}
           {notices.length > 0 && <ul className="max-h-24 shrink-0 overflow-auto border-b border-line px-4 py-2 select-text">{notices.map((n, i) => <li key={i}>{n}</li>)}</ul>}
-          {result ? (
-            <Grid key={run.current} columns={result.columns} rows={result.rows} filter={slowFilter} linked={linked} named={named} nameOf={(c, v) => names[`${lead[c]!.table} ${v}`] ?? undefined} from={trail?.row ?? null} onFollow={follow} onSee={see} onCopy={(v) => void copy(v, "Value copied")} />
+          {running && !result?.rows.length ? (
+            <div className="flex-1" />
+          ) : result && view === "raw" ? (
+            <Raw key={run.current} columns={result.columns} rows={result.rows} order={order} />
+          ) : result ? (
+            <Grid key={run.current} columns={result.columns} rows={result.rows} order={order} sort={sort} onSort={setSort} linked={linked} named={named} nameOf={(c, v) => names[`${lead[c]!.table} ${v}`] ?? undefined} from={trail?.row ?? null} onFollow={follow} onSee={see} onCopy={(v) => void copy(v, "Value copied")} />
           ) : (
             <div className="flex flex-1 items-center justify-center p-6 text-center">{running || error || status ? "" : "Pick a table, or write a query"}</div>
           )}
           {trail && db && schema ? (
             <Trail db={db.id} engine={connection.engine} schema={schema} steps={trail.steps} onSteps={(steps) => setTrail(steps.length ? { ...trail, steps } : null)} onCopy={(sql) => void copy(sql, "Trail copied")} />
           ) : (
-            linked.some(Boolean) && result!.rows.length > 0 && <p className="shrink-0 border-t border-line bg-toolbar px-3.5 py-2">Click an underlined value, or press Enter on it, to walk to the row it points at.</p>
+            view === "grid" && linked.some(Boolean) && result!.rows.length > 0 && <p className="shrink-0 border-t border-line bg-toolbar px-3.5 py-2">Click an underlined value, or press Enter on it, to walk to the row it points at.</p>
           )}
         </>
       )}

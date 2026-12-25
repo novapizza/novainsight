@@ -81,4 +81,30 @@ export const engineOf = (address: string): Engine => {
   return /^(sqlserver|mssql):|(^|;)\s*(server|data source)\s*=/i.test(address.trim()) ? "sqlserver" : "redis";
 };
 
+/** How safe the way to a server is, and what to do about it. `weak` when
+ *  others on the way could read along or pose as the server. */
+export function safety(address: string): { text: string; weak: boolean } {
+  const local = guessEnv(address) === "Local";
+  const get = (name: string) => new RegExp(`(?:[?&;]|^)\\s*${name}\\s*=\\s*([^;&#]*)`, "i").exec(address)?.[1].trim().toLowerCase();
+  const yes = (v: string | undefined) => v === "true" || v === "yes";
+  const unchecked = "Encrypted, but nobody checks that it’s the right server.";
+  const open = (how: string) => (local ? { text: `Not encrypted, which is fine on this computer. ${how}`, weak: false } : { text: `Not encrypted: others on the network could read along. ${how}`, weak: true });
+  switch (engineOf(address)) {
+    case "redis":
+      if (!/^rediss:/i.test(address.trim())) return open("Use rediss:// for TLS.");
+      return /#insecure$/i.test(address.trim()) ? { text: unchecked, weak: !local } : { text: "Encrypted and checked. For an authority of your own, add ?sslrootcert= and the path of its certificate.", weak: false };
+    case "postgres": {
+      const mode = get("sslmode") ?? (local && !get("sslrootcert") ? "prefer" : "verify-full");
+      if (mode === "disable") return open("Leave out sslmode for TLS.");
+      if (mode === "allow" || mode === "prefer") return local ? { text: "Encrypted if the server can.", weak: false } : { text: "Only encrypted if the server offers it. Leave out sslmode to insist.", weak: true };
+      return mode === "require" ? { text: unchecked, weak: !local } : { text: "Encrypted and checked. For an authority of your own, add ?sslrootcert= and the path of its certificate.", weak: false };
+    }
+    case "sqlserver": {
+      if (/^(false|no|optional)$/.test(get("encrypt") ?? "")) return open("Leave out encrypt for TLS.");
+      if (yes(get("trust ?server ?certificate"))) return { text: unchecked, weak: !local };
+      return { text: "Encrypted and checked. For a certificate of its own, add ?serverCertificate= and its path. Without a user, it signs in with Windows.", weak: false };
+    }
+  }
+}
+
 export const asConnection = (saved: Saved): Connection => ({ engine: engineOf(saved.address), name: saved.name, detail: `${saved.env}, ${hostOf(saved.address)}`, url: `saved:${saved.id}`, env: saved.env, saved });

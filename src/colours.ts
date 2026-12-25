@@ -30,3 +30,10 @@ export function dominant(node: KeyNode, mode: Mode): number {
 }
 
 export const roleOf = (node: KeyNode, mode: Mode) => LEGEND[mode][dominant(node, mode)]?.role ?? "--color-kind-other";
+
+/** A key's type as a place in `TYPES`. */
+export const kindIndex = (kind: string) => {
+  const i = (TYPES as readonly string[]).indexOf(kind);
+  return i < 0 ? 7 : i;
+};
+export const kindLabel = (kind: string) => (kindIndex(kind) === 7 ? kind : typeLabel(kindIndex(kind)));
