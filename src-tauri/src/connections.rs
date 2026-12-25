@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use nova_engine::address::{join, same_server, split};
+use nova_engine::address::{Safety, join, safety, same_server, split};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
@@ -159,6 +159,12 @@ fn new_id() -> String {
 #[tauri::command]
 pub async fn connections(book: State<'_, Book>) -> Result<Vec<Saved>> {
     book.list()
+}
+
+/// None while the address isn't one yet.
+#[tauri::command]
+pub fn address_safety(address: String) -> Option<Safety> {
+    safety(&address).ok()
 }
 
 #[tauri::command]

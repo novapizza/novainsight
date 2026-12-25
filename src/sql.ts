@@ -261,8 +261,14 @@ export function rawLine(row: Row, columns: Column[], widths: number[]): string {
   return out;
 }
 
-/** Rows as spreadsheets take them: tabs between cells, the names on top. */
+/** Rows as spreadsheets take them: tabs between cells, the names on top. Text
+ *  that a spreadsheet would run as a formula gets an apostrophe in front:
+ *  someone else may have put it in the database. */
 export function tabbed(columns: Column[], rows: Row[], order: number[]): string {
-  const cell = (v: string | null) => (v === null ? "" : /[\t\n\r"]/.test(v) ? `"${v.replaceAll('"', '""')}"` : v);
+  const cell = (v: string | null) => {
+    if (v === null) return "";
+    const safe = /^\s*[=@]/.test(v) || (/^\s*[+-]/.test(v) && !/^\s*[+-][\d\s.,:()e+-]*$/i.test(v)) ? `'${v}` : v;
+    return /[\t\n\r"]/.test(safe) ? `"${safe.replaceAll('"', '""')}"` : safe;
+  };
   return [columns.map((c) => c.name), ...order.map((r) => rows[r])].map((r) => r.map(cell).join("\t")).join("\n");
 }

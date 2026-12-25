@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import type { Connection } from "./api";
-import { safety } from "./connections";
+import { safetyText } from "./connections";
 import { commandItems, keyItems, preview, queryItems, remember, search, tableItems } from "./search";
 import { mockSchema } from "./mockSql";
 import { rawLine, rawWidths, tabbed } from "./sql";
@@ -50,8 +50,16 @@ test("writes results as text", () => {
   expect(tabbed(columns, rows, [1, 0])).toBe('id\tnote\n1234\t\n7\t"a\nb\t""c"""');
 });
 
-test("tells how safe an address is", () => {
-  const weak = (a: string) => safety(a).weak;
-  for (const a of ["redis://cache.example:6379", "rediss://cache.example#insecure", "postgres://db.example/shop?sslmode=require", "postgres://db.example/shop?sslmode=disable", "postgres://db.example/shop?sslmode=prefer", "sqlserver://db.example?encrypt=false", "sqlserver://db.example?trustServerCertificate=true", "Server=db.example;Encrypt=no", "Server=db.example;Trust Server Certificate=True;Database=x"]) expect([a, weak(a)]).toEqual([a, true]);
-  for (const a of ["redis://localhost", "rediss://cache.example", "postgres://db.example/shop", "postgres://db.example/shop?sslmode=verify-full", "sqlserver://db.example", "Server=db.example;Database=x", "postgres://localhost/shop"]) expect([a, weak(a)]).toEqual([a, false]);
+test("copied text can't become a formula", () => {
+  const cell = (v: string) => tabbed([], [[v]], [0]).split("\n").slice(1).join("\n");
+  for (const v of ["=1+1", "@SUM(1)", "+cmd|'/c calc'!A1", "-cmd|x", " =1"]) expect(cell(v)).toBe(`'${v}`);
+  expect(cell("\t=1")).toBe('"\'\t=1"');
+  for (const v of ["-7.5", "-1e-5", "+45 12 34 56 78", "2026-12-25", "a=b"]) expect(cell(v)).toBe(v);
+});
+
+test("warns about addresses others could read along with", () => {
+  expect(safetyText("redis", { local: false, way: "open" }).weak).toBe(true);
+  expect(safetyText("redis", { local: true, way: "open" }).weak).toBe(false);
+  expect(safetyText("postgres", { local: false, way: "unchecked" }).weak).toBe(true);
+  expect(safetyText("sqlserver", { local: false, way: "checked" }).weak).toBe(false);
 });

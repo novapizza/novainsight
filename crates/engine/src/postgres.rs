@@ -26,6 +26,7 @@ use tokio_postgres::types::{Format, IsNull, ToSql, Type, to_sql_checked};
 use tokio_postgres::{AsyncMessage, CancelToken, Client, Config, SimpleQueryMessage};
 use url::Url;
 
+use crate::address::Way;
 use crate::sql::{BATCH, Engine, LONG, LOOK_UP_LIMIT, MAX_BYTES, MAX_COLUMNS, MAX_ROWS, MAX_TABLES, Runner, cut, size};
 pub use crate::sql::{Column, Event, Link, LookUp, Outcome, Row, Schema, SqlError, Table, TableColumn, Transaction, Trouble};
 
@@ -104,13 +105,7 @@ pub(crate) fn config(address: &str) -> std::result::Result<(Config, Tls), String
         url.query_pairs_mut().extend_pairs(rest);
     }
     let mut c = Config::from_str(url.as_str()).map_err(|e| e.source().map_or_else(|| e.to_string(), ToString::to_string))?;
-    // Both can be given, and then the address is where it connects to.
-    let local = c.get_hostaddrs().iter().all(std::net::IpAddr::is_loopback)
-        && c.get_hosts().iter().all(|h| match h {
-            Host::Tcp(h) => is_local(h),
-            #[cfg(unix)]
-            Host::Unix(_) => true,
-        });
+    let local = is_local(&c);
     let (ssl, verify) = match mode.as_deref() {
         None if local && root.is_none() => (SslMode::Prefer, false),
         None | Some("verify-ca" | "verify-full") => (SslMode::Require, true),
@@ -132,8 +127,25 @@ pub(crate) fn config(address: &str) -> std::result::Result<(Config, Tls), String
     Ok((c, Tls { verify, root }))
 }
 
-fn is_local(host: &str) -> bool {
-    host == "localhost" || host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|a| a.is_loopback())
+fn is_local(c: &Config) -> bool {
+    // Both can be given, and then the address is where it connects to.
+    c.get_hostaddrs().iter().all(std::net::IpAddr::is_loopback)
+        && c.get_hosts().iter().all(|h| match h {
+            Host::Tcp(h) => crate::address::is_local(h),
+            #[cfg(unix)]
+            Host::Unix(_) => true,
+        })
+}
+
+pub(crate) fn safety(address: &str) -> std::result::Result<(bool, Way), String> {
+    let (c, tls) = config(address)?;
+    let way = match c.get_ssl_mode() {
+        SslMode::Disable => Way::Open,
+        SslMode::Prefer => Way::Maybe,
+        _ if tls.verify => Way::Checked,
+        _ => Way::Unchecked,
+    };
+    Ok((is_local(&c), way))
 }
 
 fn name_of(c: &Config) -> String {

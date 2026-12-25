@@ -29,6 +29,7 @@ use percent_encoding::percent_decode_str;
 use tokio::sync::Mutex;
 use url::Url;
 
+use crate::address::Way;
 use crate::sql::{BATCH, Column, Engine, Event, LONG, LOOK_UP_LIMIT, Link, LookUp, MAX_BYTES, MAX_COLUMNS, MAX_ROWS, MAX_TABLES, Outcome, Row, Runner, Schema, SqlError, Table, TableColumn, Transaction, Trouble, cut, size};
 
 type Result<T> = std::result::Result<T, SqlError>;
@@ -63,6 +64,17 @@ pub(crate) struct Target {
     trust: bool,
     /// A file with the one certificate to accept.
     certificate: Option<String>,
+}
+
+impl Target {
+    pub(crate) fn safety(&self) -> (bool, Way) {
+        let way = match &self.encryption {
+            EncryptionSetting::PreferOff => Way::Open,
+            _ if self.trust => Way::Unchecked,
+            _ => Way::Checked,
+        };
+        (crate::address::is_local(&self.host), way)
+    }
 }
 
 /// `sqlserver://user:password@host:1433/database?encrypt=&trustServerCertificate=&serverCertificate=&instance=`.
@@ -335,17 +347,23 @@ impl SqlServer {
         let sources = if reads { self.sources(client, sql).await } else { Vec::new() };
         // Also on production, for what wasn't confirmed: should a write look like
         // a read to this file, it's undone.
-        let undo = reads && (read_only || self.production && !confirmed && s.transaction == Transaction::None);
-        if undo {
-            fetch(client, "begin tran".into(), &[], None).await?;
+        let undo = match s.transaction {
+            _ if !reads || !(read_only || self.production && !confirmed) => None,
+            Transaction::None => Some(("begin tran", "if @@trancount > 0 rollback")),
+            // What the user wrote before stays.
+            Transaction::Open => Some(("save tran novainsight", "if xact_state() = 1 rollback tran novainsight")),
+            Transaction::Failed => None,
+        };
+        if let Some((begin, _)) = undo {
+            fetch(client, begin.into(), &[], None).await?;
         }
         let r = match self.runner.go_on() {
             Ok(()) => self.stream(client, sql, reads, &sources, &cancel, on).await,
             Err(_) => Err(Error::OperationCancelledError("stopped".into())),
         };
         *self.cancel.lock().unwrap() = None;
-        if undo && !client.is_connection_dead() {
-            fetch(client, "if @@trancount > 0 rollback".into(), &[], None).await?;
+        if let Some((_, end)) = undo.filter(|_| !client.is_connection_dead()) {
+            fetch(client, end.into(), &[], None).await?;
         }
         if !client.is_connection_dead() {
             let state = fetch(client, "select @@trancount, xact_state()".into(), &[], None).await.unwrap_or_default();
@@ -654,13 +672,14 @@ fn words(sql: &str) -> Option<Vec<String>> {
         } else if c.is_alphanumeric() || matches!(c, '_' | '@' | '#' | '$') {
             let end = s.find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '@' | '#' | '$'))).unwrap_or(s.len());
             let word = s[..end].to_lowercase();
-            // In `1delete` and `1.e0delete` SQL Server sees a number and a word.
+            // In `1delete` and `1.e0delete` SQL Server sees a number and a word,
+            // so anything that isn't just a number is in doubt.
             let number = |c: char| c.is_ascii_digit() || c == '$';
             let after_number = sql[..sql.len() - s.len()].strip_suffix('.').is_some_and(|b| {
                 let start = b.trim_end_matches(|c: char| c.is_alphanumeric() || matches!(c, '_' | '@' | '#' | '$')).len();
                 b[start..].starts_with(number)
             });
-            if (number(c) || after_number) && WRITES.iter().any(|w| word.contains(w)) {
+            if (number(c) || after_number) && !is_number(&word) {
                 return None;
             }
             out.push(word);
@@ -673,6 +692,19 @@ fn words(sql: &str) -> Option<Vec<String>> {
         }
     }
     Some(out)
+}
+
+/// Digits, with an exponent or as hexadecimal. Also the part after a point, and
+/// the names that start with a dollar sign.
+fn is_number(word: &str) -> bool {
+    if let Some(hex) = word.strip_prefix("0x") {
+        return hex.chars().all(|c| c.is_ascii_hexdigit());
+    }
+    if let Some(rest) = word.strip_prefix('$') {
+        return rest.chars().all(|c| c.is_ascii_digit()) || matches!(rest, "action" | "identity" | "partition" | "rowguid");
+    }
+    let (whole, exponent) = word.split_once('e').unwrap_or((word, ""));
+    whole.chars().chain(exponent.chars()).all(|c| c.is_ascii_digit())
 }
 
 /// Reserved words that start, or are part of, something that isn't just reading.
@@ -863,6 +895,11 @@ mod tests {
             "select next value for seq",
             "select 1; disable trigger t on x",
             "select 1 as a disable trigger t on x",
+            "select 1 from x where 1=1disable trigger t on x",
+            "select 1 where 1=1e5disable trigger t on x",
+            "select 0x1fenable trigger t on x",
+            "select 1next value for seq",
+            "select $disable trigger t on x",
             "select 1 as a enable /* x */ trigger t on x",
             "select 1 as a add signature to p by certificate c",
             "select 1 as a end conversation @h",

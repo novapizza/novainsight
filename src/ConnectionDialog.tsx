@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import type { Environment } from "./api";
-import { connectionsApi as api, engineOf, guessEnv, safety, type Saved } from "./connections";
+import { connectionsApi as api, engineOf, type Safety, safetyText, type Saved } from "./connections";
 import { Confirm, DANGER_BUTTON, FIELD, Segments } from "./parts";
 
 const RULES: Record<Environment, string> = {
@@ -28,7 +28,18 @@ export function ConnectionDialog({ old, onSaved, onDeleted, onCancel }: Props) {
   const [error, setError] = useState("");
   // It was about what's just been changed.
   useEffect(() => setError(""), [address, password]);
-  const chosen = env ?? guessEnv(address);
+  const [judged, setJudged] = useState<{ address: string; safety: Safety | null } | null>(null);
+  useEffect(() => {
+    let current = true;
+    void api.safety(address).then((safety) => current && setJudged({ address, safety }));
+    return () => {
+      current = false;
+    };
+  }, [address]);
+  const safety = judged?.address === address ? judged.safety : null;
+  const told = safety && safetyText(engineOf(address), safety);
+  // Anything that isn't known to be this computer counts as production.
+  const chosen = env ?? (safety?.local ? "Local" : "Production");
 
   const run = (work: Promise<void>) => {
     setBusy(true);
@@ -60,7 +71,7 @@ export function ConnectionDialog({ old, onSaved, onDeleted, onCancel }: Props) {
       <label className="flex flex-col gap-1.5">
         Address
         <input value={address} onChange={(e) => setAddress(e.target.value)} placeholder="redis://, postgres://, sqlserver:// or Server=…" spellCheck={false} autoComplete="off" className={`${FIELD} h-8 font-mono`} />
-        <span className="text-[10px] font-normal">{address.trim() && <span className={safety(address).weak ? "text-warning-text" : ""}>{safety(address).text}</span>} A password in the address goes to your keychain too.</span>
+        <span className="text-[10px] font-normal">{told && <span className={told.weak ? "text-warning-text" : ""}>{told.text}</span>} A password in the address goes to your keychain too.</span>
       </label>
       <label className="flex flex-col gap-1.5">
         Password

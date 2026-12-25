@@ -19,7 +19,16 @@ export interface Entry {
   password: string | null;
 }
 
+/** Told by the engine, which is what connects. */
+export interface Safety {
+  /** Every host in the address is this computer. */
+  local: boolean;
+  way: "open" | "maybe" | "unchecked" | "checked";
+}
+
 interface ConnectionsApi {
+  /** null while the address isn't one yet. */
+  safety(address: string): Promise<Safety | null>;
   list(): Promise<Saved[]>;
   save(entry: Entry): Promise<Saved>;
   remove(id: string): Promise<void>;
@@ -28,6 +37,7 @@ interface ConnectionsApi {
 }
 
 const engine: ConnectionsApi = {
+  safety: (address) => invoke("address_safety", { address }),
   list: () => invoke("connections"),
   save: (entry) => invoke("save_connection", { entry }),
   remove: (id) => invoke("delete_connection", { id }),
@@ -37,6 +47,7 @@ const engine: ConnectionsApi = {
 function mock(): ConnectionsApi {
   let list: Saved[] = [];
   return {
+    safety: async (address) => ({ local: /localhost|127\.0\.0\.1/.test(address), way: address.startsWith("redis:") ? "open" : "checked" }),
     list: async () => list,
     async save(e) {
       if (!/^(rediss?|postgres(ql)?|sqlserver|mssql):\/\/./.test(e.address)) throw "Enter an address like redis://host:6379/0, postgres://user@host/database or sqlserver://user@host/database";
@@ -64,46 +75,25 @@ export function hostOf(address: string): string {
   }
 }
 
-/** Anything that isn't this computer counts as production until told otherwise. */
-export function guessEnv(address: string): Environment {
-  // Server=host\instance,port;Database=…
-  const server = /(?:^|;)\s*(?:server|data source)\s*=\s*(?:tcp:)?([^;,\\]*)/i.exec(address)?.[1].trim();
-  if (server) return ["localhost", "127.0.0.1", ".", "(local)"].includes(server.toLowerCase()) ? "Local" : "Production";
-  try {
-    return ["localhost", "127.0.0.1", "[::1]"].includes(new URL(address.trim()).hostname) ? "Local" : "Production";
-  } catch {
-    return "Production";
-  }
-}
-
 export const engineOf = (address: string): Engine => {
   if (/^postgres(ql)?:/i.test(address.trim())) return "postgres";
   return /^(sqlserver|mssql):|(^|;)\s*(server|data source)\s*=/i.test(address.trim()) ? "sqlserver" : "redis";
 };
 
-/** How safe the way to a server is, and what to do about it. `weak` when
- *  others on the way could read along or pose as the server. */
-export function safety(address: string): { text: string; weak: boolean } {
-  const local = guessEnv(address) === "Local";
-  const get = (name: string) => new RegExp(`(?:[?&;]|^)\\s*${name}\\s*=\\s*([^;&#]*)`, "i").exec(address)?.[1].trim().toLowerCase();
-  const yes = (v: string | undefined) => v === "true" || v === "yes";
-  const unchecked = "Encrypted, but nobody checks that it’s the right server.";
-  const open = (how: string) => (local ? { text: `Not encrypted, which is fine on this computer. ${how}`, weak: false } : { text: `Not encrypted: others on the network could read along. ${how}`, weak: true });
-  switch (engineOf(address)) {
-    case "redis":
-      if (!/^rediss:/i.test(address.trim())) return open("Use rediss:// for TLS.");
-      return /#insecure$/i.test(address.trim()) ? { text: unchecked, weak: !local } : { text: "Encrypted and checked. For an authority of your own, add ?sslrootcert= and the path of its certificate.", weak: false };
-    case "postgres": {
-      const mode = get("sslmode") ?? (local && !get("sslrootcert") ? "prefer" : "verify-full");
-      if (mode === "disable") return open("Leave out sslmode for TLS.");
-      if (mode === "allow" || mode === "prefer") return local ? { text: "Encrypted if the server can.", weak: false } : { text: "Only encrypted if the server offers it. Leave out sslmode to insist.", weak: true };
-      return mode === "require" ? { text: unchecked, weak: !local } : { text: "Encrypted and checked. For an authority of your own, add ?sslrootcert= and the path of its certificate.", weak: false };
+/** What to tell about the way to a server. `weak` when others on the way could
+ *  read along or pose as the server. */
+export function safetyText(engine: Engine, { local, way }: Safety): { text: string; weak: boolean } {
+  switch (way) {
+    case "open": {
+      const how = { redis: "Use rediss:// for TLS.", postgres: "Leave out sslmode for TLS.", sqlserver: "Leave out encrypt for TLS." }[engine];
+      return { text: `${local ? "Not encrypted, which is fine on this computer." : "Not encrypted: others on the network could read along."} ${how}`, weak: !local };
     }
-    case "sqlserver": {
-      if (/^(false|no|optional)$/.test(get("encrypt") ?? "")) return open("Leave out encrypt for TLS.");
-      if (yes(get("trust ?server ?certificate"))) return { text: unchecked, weak: !local };
-      return { text: "Encrypted and checked. For a certificate of its own, add ?serverCertificate= and its path. Without a user, it signs in with Windows.", weak: false };
-    }
+    case "maybe":
+      return { text: local ? "Encrypted if the server can." : "Only encrypted if the server offers it. Leave out sslmode to insist.", weak: !local };
+    case "unchecked":
+      return { text: "Encrypted, but nobody checks that it’s the right server.", weak: !local };
+    case "checked":
+      return { text: engine === "sqlserver" ? "Encrypted and checked. For a certificate of its own, add ?serverCertificate= and its path. Without a user, it signs in with Windows." : "Encrypted and checked. For an authority of your own, add ?sslrootcert= and the path of its certificate.", weak: false };
   }
 }
 

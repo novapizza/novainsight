@@ -63,6 +63,7 @@ fn main() {
             settings::save_settings,
             connections::connections,
             connections::save_connection,
+            connections::address_safety,
             connections::delete_connection,
         ])
         .run(tauri::generate_context!())
