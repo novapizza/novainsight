@@ -55,8 +55,8 @@ pub enum Finding {
 #[serde(rename_all = "camelCase")]
 pub struct SlowCommand {
     pub command: String,
-    /// The command with its first argument, for the slowest call.
-    pub example: String,
+    /// The first argument of the slowest call.
+    pub argument: Option<String>,
     pub count: u64,
     pub max_ms: f64,
 }
@@ -371,12 +371,12 @@ fn slow_commands(log: &Value, since: i64) -> Vec<SlowCommand> {
             continue;
         }
         let command = text(&args[0]).to_uppercase();
-        let example = args.get(1).map_or(command.clone(), |a| format!("{command} {}", text(a).chars().take(80).collect::<String>()));
+        let argument = args.get(1).map(|a| text(a).chars().take(80).collect::<String>());
         let ms = *us as f64 / 1000.0;
-        let c = by.entry(command.clone()).or_insert_with(|| SlowCommand { command, example: String::new(), count: 0, max_ms: 0.0 });
+        let c = by.entry(command.clone()).or_insert_with(|| SlowCommand { command, argument: None, count: 0, max_ms: 0.0 });
         c.count += 1;
         if ms > c.max_ms {
-            (c.max_ms, c.example) = (ms, example);
+            (c.max_ms, c.argument) = (ms, argument);
         }
     }
     let mut list: Vec<_> = by.into_values().collect();
@@ -462,7 +462,7 @@ mod tests {
         let entry = |at, us, args: &[&str]| Value::Array(vec![Value::Int(1), Value::Int(at), Value::Int(us), Value::Array(args.iter().map(|a| s(a)).collect()), s("addr"), s("")]);
         let log = Value::Array(vec![entry(100, 12_000, &["hgetall", "a"]), entry(100, 412_000, &["KEYS", "session:*"]), entry(100, 90_000, &["keys", "x"]), entry(1, 900_000, &["DEL", "old"]), entry(100, 500, &["GET", "quick"])]);
         let got = slow_commands(&log, 50);
-        assert_eq!(got.iter().map(|c| (c.example.as_str(), c.count, c.max_ms)).collect::<Vec<_>>(), [("KEYS session:*", 2, 412.0), ("HGETALL a", 1, 12.0)]);
+        assert_eq!(got.iter().map(|c| (c.command.as_str(), c.argument.as_deref().unwrap(), c.count, c.max_ms)).collect::<Vec<_>>(), [("KEYS", "session:*", 2, 412.0), ("HGETALL", "a", 1, 12.0)]);
     }
 
     #[test]

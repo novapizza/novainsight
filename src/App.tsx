@@ -10,7 +10,8 @@ import { bytes, count, percent } from "./format";
 import { KeyMap, type Path, type Size } from "./KeyMap";
 import { Keys } from "./Keys";
 import { Logo } from "./Logo";
-import { BUTTON, ICON_BUTTON, type Message, ROW, Segments, Toast } from "./parts";
+import { BUTTON, Confirm, ICON_BUTTON, type Message, ROW, Segments, Toast } from "./parts";
+import { Query } from "./Query";
 
 const find = (root: KeyNode, path: Path) => path.reduce<KeyNode | undefined>((n, p) => n?.children.find((c) => c.name === p), root);
 
@@ -98,6 +99,13 @@ export function App() {
   const [search, setSearch] = useState("");
   const [openKey, setOpenKey] = useState<string | null>(null);
   const [message, setMessage] = useState<Message | null>(null);
+  /** Where the Query screen puts its tables. */
+  const [sidebar, setSidebar] = useState<HTMLElement | null>(null);
+  const [inTransaction, setInTransaction] = useState(false);
+  /** Where the user wants to go while a transaction is open. */
+  const [leaving, setLeaving] = useState<Connection | null>(null);
+  const redis = current?.engine === "redis" ? current : null;
+  const sql = current?.engine === "postgres" ? current : null;
   const closeMessage = useCallback(() => setMessage(null), []);
 
   useEffect(() => {
@@ -116,24 +124,24 @@ export function App() {
   useEffect(() => {
     setShot(null);
     setError("");
-    if (current) return scanMap(current.url, setShot, setError);
-  }, [current, run]);
+    if (redis) return scanMap(redis.url, setShot, setError);
+  }, [redis, run]);
 
   // The connection the Keys screen works through. Production starts read only.
   useEffect(() => {
     setServer(null);
     setServerError("");
-    if (!current) return;
-    const locked = current.env === "Production";
+    if (!redis) return;
+    const locked = redis.env === "Production";
     setReadOnly(locked);
     let live = true;
-    const opened = keysApi.connect(current.url, locked);
+    const opened = keysApi.connect(redis.url, locked);
     opened.then((s) => live && setServer(s), (e) => live && setServerError(String(e)));
     return () => {
       live = false;
       opened.then((s) => keysApi.disconnect(s.id), () => {});
     };
-  }, [current]);
+  }, [redis]);
 
   useEffect(() => {
     if (screen === "doctor" && server) setExamined(server.id);
@@ -148,7 +156,9 @@ export function App() {
     setScreen("keys");
   };
 
-  const open = (c: Connection) => {
+  const open = (c: Connection, sure = false) => {
+    // Leaving closes the connection, and the transaction with it.
+    if (inTransaction && !sure) return c === current ? undefined : setLeaving(c);
     if (c !== current) {
       setSearch("");
       setOpenKey(null);
@@ -193,7 +203,7 @@ export function App() {
       <header className="flex h-[53px] shrink-0 items-center gap-2 border-b border-line bg-toolbar px-2.5">
         <Logo />
         <h1 className="mr-8 text-[21px] font-extrabold text-fg">NovaInsight</h1>
-        <nav aria-label="Screens" className="mr-auto"><Segments label="Screen" hideLabel value={screen} onPick={setScreen} options={[["map", "Map"], ["keys", "Keys"], ["doctor", "Doctor"]]} /></nav>
+        <nav aria-label="Screens" className="mr-auto">{!sql && <Segments label="Screen" hideLabel value={screen} onPick={setScreen} options={[["map", "Map"], ["keys", "Keys"], ["doctor", "Doctor"]]} />}</nav>
         <button className={ICON_BUTTON} aria-label={light ? "Switch to dark" : "Switch to light"} onClick={() => setLight(!light)}>
           {light ? <Sun size={16} /> : <Moon size={16} />}
         </button>
@@ -217,16 +227,18 @@ export function App() {
             </div>
           ))}
           <button className={`${BUTTON} mt-2`} onClick={() => setEditing("new")}><Plus size={16} /> Add connection</button>
-          {screen === "map" && shot && <h2 className="px-2.5 pt-3.5 pb-1 font-semibold text-fg">Biggest prefixes</h2>}
-          {screen === "map" && shot?.root.children.slice(0, 20).map((g) => (
+          {sql && <div ref={setSidebar} className="flex flex-col" />}
+          {!sql && screen === "map" && shot && <h2 className="px-2.5 pt-3.5 pb-1 font-semibold text-fg">Biggest prefixes</h2>}
+          {!sql && screen === "map" && shot?.root.children.slice(0, 20).map((g) => (
             <button key={g.name} onClick={() => zoomTo([g.name])} className={`${ROW} h-7 hover:bg-toolbar-hover`}>
               <span className="min-w-0 flex-1 truncate">{g.name || "(no prefix)"}</span>
               <span className="text-[10px] tabular-nums">{bytes(g.bytes)}</span>
             </button>
           ))}
         </nav>
+        {sql && <Query key={`${sql.url} ${run}`} connection={sql} sidebar={sidebar} onTransaction={setInTransaction} say={setMessage} />}
         {server && current && examined === server.id && <Doctor key={server.id} server={server} env={current.env} readOnly={readOnly} onReadOnly={lock} hidden={screen !== "doctor"} onBrowse={browse} say={setMessage} />}
-        {(screen === "keys" || (screen === "doctor" && !server)) && (
+        {!sql && (screen === "keys" || (screen === "doctor" && !server)) && (
           <main className="flex min-w-0 flex-1">
             {server && current ? (
               <Keys key={server.id} server={server} env={current.env} readOnly={readOnly} onReadOnly={lock} search={search} onSearch={setSearch} open={openKey} onOpen={setOpenKey} say={setMessage} inMemory={inMemory} />
@@ -237,7 +249,7 @@ export function App() {
             )}
           </main>
         )}
-        {screen === "map" && <main className="flex min-w-0 flex-1 flex-col bg-content">
+        {!sql && screen === "map" && <main className="flex min-w-0 flex-1 flex-col bg-content">
           <div className="flex shrink-0 flex-wrap items-center gap-x-10 gap-y-2.5 border-b border-line bg-toolbar p-2.5">
             <Segments label="Size" value={size} onPick={setSize} options={[["bytes", "Memory"], ["keys", "Keys"]]} />
             <Segments label="Colour" value={mode} onPick={setMode} options={[["types", "Type"], ["ttl", "Expiry"], ["idle", "Last used"]]} />
@@ -295,10 +307,15 @@ export function App() {
             </footer>
           )}
         </main>}
-        {screen === "map" && shot && node && <Inspector node={node} path={picked} total={shot.root.bytes} onOpen={setSelected} onBrowse={() => browse(prefixPattern(picked), null)} onKey={(k) => browse(prefixPattern(picked), k)} />}
+        {!sql && screen === "map" && shot && node && <Inspector node={node} path={picked} total={shot.root.bytes} onOpen={setSelected} onBrowse={() => browse(prefixPattern(picked), null)} onKey={(k) => browse(prefixPattern(picked), k)} />}
       </div>
       <footer className="h-[15px] shrink-0 border-t border-line bg-elevated text-center text-[8px] leading-[14px] text-fg-faint">Go on, look inside</footer>
       {editing && <ConnectionDialog old={editing === "new" ? undefined : editing} onSaved={onSaved} onDeleted={() => editing !== "new" && onDeleted(editing.id)} onCancel={() => setEditing(null)} />}
+      {leaving && (
+        <Confirm title="Leave the open transaction?" action="Roll back and leave" onCancel={() => setLeaving(null)} onConfirm={() => (setLeaving(null), open(leaving, true))}>
+          <p className="font-normal">Leaving <span className="font-medium text-fg">{current?.name}</span> rolls back what this transaction changed. Commit it first to keep the changes.</p>
+        </Confirm>
+      )}
       {message && <Toast message={message} onClose={closeMessage} />}
     </div>
   );

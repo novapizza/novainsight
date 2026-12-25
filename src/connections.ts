@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { type Connection, type Environment, usesMock } from "./api";
+import { type Connection, type Engine, type Environment, usesMock } from "./api";
 
 /** A saved connection as the engine tells it. The password stays in the keychain. */
 export interface Saved {
@@ -39,7 +39,7 @@ function mock(): ConnectionsApi {
   return {
     list: async () => list,
     async save(e) {
-      if (!/^rediss?:\/\/./.test(e.address)) throw "Enter an address like redis://host:6379/0";
+      if (!/^(rediss?|postgres(ql)?):\/\/./.test(e.address)) throw "Enter an address like redis://host:6379/0 or postgres://user@host/database";
       const old = list.find((c) => c.id === e.id);
       const saved = { id: old?.id ?? String(Date.now()), name: e.name || hostOf(e.address), address: e.address.replace(/:[^:@/]*@/, "@"), env: e.env, hasPassword: e.password === null ? !!old?.hasPassword : e.password !== "" };
       list = old ? list.map((c) => (c === old ? saved : c)) : [...list, saved];
@@ -73,4 +73,6 @@ export function guessEnv(address: string): Environment {
   }
 }
 
-export const asConnection = (saved: Saved): Connection => ({ name: saved.name, detail: `${saved.env}, ${hostOf(saved.address)}`, url: `saved:${saved.id}`, env: saved.env, saved });
+export const engineOf = (address: string): Engine => (/^postgres(ql)?:/i.test(address.trim()) ? "postgres" : "redis");
+
+export const asConnection = (saved: Saved): Connection => ({ engine: engineOf(saved.address), name: saved.name, detail: `${saved.env}, ${hostOf(saved.address)}`, url: `saved:${saved.id}`, env: saved.env, saved });

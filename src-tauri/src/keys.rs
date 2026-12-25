@@ -40,8 +40,8 @@ fn text(e: impl std::fmt::Display) -> String {
 
 #[derive(Serialize)]
 pub struct Connected {
-    id: u32,
-    name: String,
+    pub id: u32,
+    pub name: String,
 }
 
 #[tauri::command]

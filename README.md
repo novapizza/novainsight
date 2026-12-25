@@ -1,6 +1,6 @@
 # NovaInsight
 
-A desktop client for Redis, PostgreSQL and SQL Server. So far it has three Redis screens: the keyspace map, Keys for viewing and editing, and Doctor for finding and fixing problems.
+A desktop client for Redis, PostgreSQL and SQL Server. Redis has three screens: the keyspace map, Keys for viewing and editing, and Doctor for finding and fixing problems. PostgreSQL has Query, for running SQL and following foreign keys. SQL Server isn't built yet.
 
 Tauri 2 with a Rust engine, React 19 and Tailwind 4. The look follows [nova-design](https://github.com/novapizza/nova-design); what differs is in [design/STYLEGUIDE.md](design/STYLEGUIDE.md).
 
@@ -57,6 +57,16 @@ They're in `connections.json` in the app's data folder, without passwords. Those
 - The one fix it runs itself sets an expiry, and needs Redis 7. Redis deletes those keys when the time is up. Until then it can be undone, also after a restart: the fix is kept encrypted in `history.db`. Undo leaves expiries set by others alone.
 - For everything else it shows the commands and advice.
 
+## How Query works
+
+- Ctrl or ⌘ Enter runs the selection, or the statement at the cursor, one at a time. Esc stops it. In the results, arrow keys move, Enter follows an underlined value and Ctrl or ⌘ C copies one.
+- Results stop at 10,000 rows or 32 MB, and values at 64 KB. A query that only reads is ended there. Sorting and filtering work on the rows shown.
+- Underlined values are primary and foreign keys. The trail looks rows up on a second connection that is always read only and gives up after 5 seconds, so it doesn't see what an open transaction changed.
+- On a read-only connection every statement runs in a read-only transaction, so PostgreSQL itself refuses writes, also those inside functions. When edits are allowed on production, statements are tried read only first, and what writes needs a yes. This guards against mistakes. It doesn't replace a database user with fewer rights.
+- `COPY` and parameters like `$1` aren't supported.
+- What you write is kept per connection until the app closes, not on disk.
+- Without `sslmode`, the connection is encrypted when the server can, but the server's identity isn't checked, as with `psql`. Use `?sslmode=verify-full` for that.
+
 ## Tests
 
 ```bash
@@ -70,5 +80,5 @@ npm run bench:map    # the map's speed targets, on the 5 million keys
 
 - `crates/engine`: talks to the databases. Knows nothing about the window.
 - `src-tauri`: the window, and the commands the interface can call.
-- `src`: the interface. `api.ts` is the only file that knows whether the engine or `mock.ts` answers.
+- `src`: the interface. The `api.ts`, `sqlApi.ts`, `connections.ts` and `checkup.ts` files choose between the engine and made-up data.
 - `dev`, `scripts/db.mjs`: the test servers.

@@ -48,14 +48,14 @@ export function Confirm({ title, action, disabled, extra, onConfirm, onCancel, c
 }
 
 /** The lock on a production connection. */
-export function ReadOnly({ on, onChange }: { on: boolean; onChange: (on: boolean) => void }) {
+export function ReadOnly({ on, onChange, what = "You’ll see what each write changes and confirm it." }: { on: boolean; onChange: (on: boolean) => void; what?: string }) {
   const [asking, setAsking] = useState(false);
   return (
     <>
       {on ? <button className={BUTTON} onClick={() => setAsking(true)}><Lock size={16} /> Read only</button> : <button className={BUTTON} onClick={() => onChange(true)}><LockOpen size={16} className="text-warning-text" /> Lock again</button>}
       {asking && (
         <Confirm title="Allow edits on production?" action="Allow edits" onCancel={() => setAsking(false)} onConfirm={() => (setAsking(false), onChange(false))}>
-          <p className="font-normal">You’ll see what each write changes and confirm it. Production is read only again the next time you open it.</p>
+          <p className="font-normal">{what} Production is read only again the next time you open it.</p>
         </Confirm>
       )}
     </>

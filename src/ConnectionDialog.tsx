@@ -1,11 +1,11 @@
 import { useEffect, useState } from "react";
 import type { Environment } from "./api";
-import { connectionsApi as api, guessEnv, type Saved } from "./connections";
+import { connectionsApi as api, engineOf, guessEnv, type Saved } from "./connections";
 import { Confirm, DANGER_BUTTON, FIELD, Segments } from "./parts";
 
 const RULES: Record<Environment, string> = {
-  Local: "Edits are written as soon as you press Write.",
-  Staging: "Edits are written as soon as you press Write.",
+  Local: "Writes happen as soon as you ask for them.",
+  Staging: "Writes happen as soon as you ask for them.",
   Production: "Opens read only. You confirm each write after you allow edits.",
 };
 
@@ -43,7 +43,7 @@ export function ConnectionDialog({ old, onSaved, onDeleted, onCancel }: Props) {
   if (deleting && old)
     return (
       <Confirm key="delete" title="Delete this connection?" action="Delete connection" disabled={busy} onCancel={() => (setDeleting(false), setError(""))} onConfirm={() => run(api.remove(old.id).then(onDeleted))}>
-        <p className="font-normal"><span className="font-medium text-fg">{old.name}</span> and its password are removed from this computer. The data in Redis stays, and so does the history of its keys.</p>
+        <p className="font-normal"><span className="font-medium text-fg">{old.name}</span> and its password are removed from this computer. {engineOf(old.address) === "redis" ? "The data in Redis stays, and so does the history of its keys." : "The database stays as it is."}</p>
         {problem}
       </Confirm>
     );
@@ -59,8 +59,8 @@ export function ConnectionDialog({ old, onSaved, onDeleted, onCancel }: Props) {
     >
       <label className="flex flex-col gap-1.5">
         Address
-        <input value={address} onChange={(e) => setAddress(e.target.value)} placeholder="redis://host:6379/0" spellCheck={false} autoComplete="off" className={`${FIELD} h-8 font-mono`} />
-        <span className="text-[10px] font-normal">Use rediss:// for TLS. A password in the address goes to your keychain too.</span>
+        <input value={address} onChange={(e) => setAddress(e.target.value)} placeholder="redis://host:6379/0 or postgres://user@host/database" spellCheck={false} autoComplete="off" className={`${FIELD} h-8 font-mono`} />
+        <span className="text-[10px] font-normal">{engineOf(address) === "postgres" ? "Add ?sslmode=verify-full to check who you’re talking to." : "Use rediss:// for TLS."} A password in the address goes to your keychain too.</span>
       </label>
       <label className="flex flex-col gap-1.5">
         Password
