@@ -64,6 +64,19 @@ pub struct Snapshot {
     /// Why part of the picture is missing (an ACL that forbids a command, …).
     pub missing: Vec<String>,
     pub root: Node,
+    /// The biggest keys among those measured, biggest first.
+    #[serde(skip)]
+    pub biggest: Vec<Biggest>,
+    /// The most used ones with Redis's counter. Only under an LFU policy.
+    #[serde(skip)]
+    pub busiest: Vec<(u64, String)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Biggest {
+    pub bytes: u64,
+    pub key: String,
+    pub kind: &'static str,
 }
 
 /// One prefix. Every number is an estimate for the whole database.
@@ -78,6 +91,11 @@ pub struct Node {
     pub ttl: [f64; 4],
     /// Keys by last use: within an hour, a day, 30 days, longer ago.
     pub idle: [f64; 4],
+    /// Keys that never expire and weren't used for 30 days, and their size.
+    #[serde(skip)]
+    pub stale: f64,
+    #[serde(skip)]
+    pub stale_bytes: f64,
     pub examples: Vec<String>,
     pub children: Vec<Node>,
 }
@@ -90,6 +108,8 @@ struct Branch {
     types: [u64; 8],
     ttl: [u64; 4],
     idle: [u64; 4],
+    stale: u64,
+    stale_bytes: u64,
     examples: Vec<String>,
     children: HashMap<String, Branch>,
 }
@@ -98,6 +118,7 @@ struct Detail {
     kind: usize,
     ttl: usize,
     idle: Option<usize>,
+    uses: Option<u64>,
     bytes: u64,
 }
 
@@ -105,29 +126,52 @@ struct Detail {
 struct Can {
     memory: bool,
     idle: bool,
+    /// Redis counts uses instead of keeping a last-used time.
+    uses: bool,
+}
+
+/// Keeps the `N` highest entries.
+struct Top<T>(Vec<(u64, T)>);
+
+impl<T> Top<T> {
+    const N: usize = 20;
+
+    fn offer(&mut self, n: u64, item: impl FnOnce() -> T) {
+        if self.0.len() == Self::N && self.0.last().is_some_and(|l| l.0 >= n) {
+            return;
+        }
+        let at = self.0.partition_point(|e| e.0 >= n);
+        self.0.insert(at, (n, item()));
+        self.0.truncate(Self::N);
+    }
 }
 
 /// Scan the database `url` points at. `on_snapshot` gets a picture about every
 /// `every`, and a last one with `done` set unless `stop` ended the scan early.
-pub async fn scan(url: &str, every: Duration, stop: &AtomicBool, mut on_snapshot: impl FnMut(Snapshot)) -> Result<(), MapError> {
+pub async fn scan(url: &str, every: Duration, stop: &AtomicBool, on_snapshot: impl FnMut(Snapshot)) -> Result<(), MapError> {
     let client = Client::open(url).map_err(|_| MapError::Address)?;
     let config = AsyncConnectionConfig::new().set_connection_timeout(Some(CONNECT_TIMEOUT)).set_response_timeout(Some(REPLY_TIMEOUT));
     let mut con = client.get_multiplexed_async_connection_with_config(&config).await.map_err(MapError::Connect)?;
+    scan_on(&mut con, every, stop, false, on_snapshot).await
+}
 
-    let info: String = cmd("INFO").query_async(&mut con).await?;
+/// The scan on an open connection. `all` measures every key instead of a sample.
+pub(crate) async fn scan_on(con: &mut MultiplexedConnection, every: Duration, stop: &AtomicBool, all: bool, mut on_snapshot: impl FnMut(Snapshot)) -> Result<(), MapError> {
+    let info: String = cmd("INFO").query_async(con).await?;
     let field = |name: &str| info.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(':')).unwrap_or("").trim().to_owned();
     let version = field("redis_version");
     let used_memory = field("used_memory").parse().unwrap_or(0);
     let mut missing = Vec::new();
-    let can = check(&mut con, &field("maxmemory_policy"), &mut missing).await?;
+    let can = check(con, &field("maxmemory_policy"), &mut missing).await?;
 
     let started = Instant::now();
     let mut last = started;
     let mut first = true;
     let mut root = Branch::default();
+    let (mut biggest, mut busiest) = (Top(Vec::new()), Top(Vec::new()));
     let (mut scanned, mut cursor) = (0u64, 0u64);
     loop {
-        let (next, keys): (u64, Vec<Vec<u8>>) = cmd("SCAN").arg(cursor).arg("COUNT").arg(SCAN_COUNT).query_async(&mut con).await?;
+        let (next, keys): (u64, Vec<Vec<u8>>) = cmd("SCAN").arg(cursor).arg("COUNT").arg(SCAN_COUNT).query_async(con).await?;
         let mut picked: Vec<(Vec<u8>, Vec<String>)> = Vec::new();
         for key in keys {
             scanned += 1;
@@ -138,14 +182,19 @@ pub async fn scan(url: &str, every: Duration, stop: &AtomicBool, mut on_snapshot
             if branch.examples.len() < EXAMPLES {
                 branch.examples.push(name.into_owned());
             }
-            if branch.seen <= SAMPLE_FIRST || branch.seen % SAMPLE_STRIDE == 0 {
+            if all || branch.seen <= SAMPLE_FIRST || branch.seen % SAMPLE_STRIDE == 0 {
                 picked.push((key, path));
             }
         }
         for batch in picked.chunks(DETAIL_BATCH) {
-            for ((_, path), detail) in batch.iter().zip(details(&mut con, batch, &can).await?) {
+            for ((key, path), detail) in batch.iter().zip(details(con, batch, &can).await?) {
                 // None: the key expired between SCAN and here.
                 if let Some(d) = detail {
+                    let name = || String::from_utf8_lossy(key).into_owned();
+                    biggest.offer(d.bytes, || (name(), TYPES[d.kind]));
+                    if let Some(uses) = d.uses {
+                        busiest.offer(uses, name);
+                    }
                     root.at(path.clone()).0.add(&d);
                 }
             }
@@ -157,7 +206,7 @@ pub async fn scan(url: &str, every: Duration, stop: &AtomicBool, mut on_snapshot
         }
         // The first picture comes sooner than the rest: an empty map helps nobody.
         if done || last.elapsed() >= if first { every / 2 } else { every } {
-            let total_keys: u64 = cmd("DBSIZE").query_async(&mut con).await?;
+            let total_keys: u64 = cmd("DBSIZE").query_async(con).await?;
             let scale = if done || scanned == 0 { 1.0 } else { (total_keys as f64 / scanned as f64).max(1.0) };
             on_snapshot(Snapshot {
                 version: version.clone(),
@@ -168,6 +217,8 @@ pub async fn scan(url: &str, every: Duration, stop: &AtomicBool, mut on_snapshot
                 done,
                 missing: missing.clone(),
                 root: root.node(String::new(), scale),
+                biggest: biggest.0.iter().map(|(bytes, (key, kind))| Biggest { bytes: *bytes, key: key.clone(), kind }).collect(),
+                busiest: busiest.0.clone(),
             });
             first = false;
             last = Instant::now();
@@ -191,13 +242,14 @@ async fn check(con: &mut MultiplexedConnection, policy: &str, missing: &mut Vec<
     // Under an LFU policy Redis counts uses and keeps no last-used time.
     let lfu = policy.contains("lfu");
     let idle = !lfu && allowed("OBJECT", "IDLETIME").await?;
+    let uses = lfu && allowed("OBJECT", "FREQ").await?;
     if !memory {
         missing.push("This user may not run MEMORY USAGE, so sizes are missing.".into());
     }
     if !idle {
         missing.push(if lfu { "This server uses an LFU policy, which keeps no last-used time.".into() } else { "This user may not run OBJECT IDLETIME, so last use is missing.".into() });
     }
-    Ok(Can { memory, idle })
+    Ok(Can { memory, idle, uses })
 }
 
 async fn details(con: &mut MultiplexedConnection, batch: &[(Vec<u8>, Vec<String>)], can: &Can) -> Result<Vec<Option<Detail>>, MapError> {
@@ -210,8 +262,11 @@ async fn details(con: &mut MultiplexedConnection, batch: &[(Vec<u8>, Vec<String>
         if can.idle {
             p.cmd("OBJECT").arg("IDLETIME").arg(key);
         }
+        if can.uses {
+            p.cmd("OBJECT").arg("FREQ").arg(key);
+        }
     }
-    let per = 2 + can.memory as usize + can.idle as usize;
+    let per = 2 + can.memory as usize + can.idle as usize + can.uses as usize;
     // Raw replies: one key's error must not lose the other keys' answers.
     let replies = con.req_packed_commands(&p, 0, batch.len() * per).await?;
     Ok(replies.chunks(per).map(|r| read_detail(r, can)).collect())
@@ -245,7 +300,9 @@ fn read_detail(r: &[Value], can: &Can) -> Option<Detail> {
         s if s < 30 * 24 * HOUR => 2,
         _ => 3,
     });
-    Some(Detail { kind, ttl, idle, bytes })
+    // Idle and uses never come together: the policy decides which one there is.
+    let uses = if can.uses { int(r.last()).map(|n| n as u64) } else { None };
+    Some(Detail { kind, ttl, idle, uses, bytes })
 }
 
 impl Branch {
@@ -273,6 +330,10 @@ impl Branch {
         if let Some(i) = d.idle {
             self.idle[i] += 1;
         }
+        if d.ttl == 0 && d.idle == Some(3) {
+            self.stale += 1;
+            self.stale_bytes += d.bytes;
+        }
     }
 
     fn node(&self, name: String, scale: f64) -> Node {
@@ -286,6 +347,8 @@ impl Branch {
             types: self.types.map(|n| n as f64 * each),
             ttl: self.ttl.map(|n| n as f64 * each),
             idle: self.idle.map(|n| n as f64 * each),
+            stale: self.stale as f64 * each,
+            stale_bytes: self.stale_bytes as f64 * each,
             examples: self.examples.clone(),
             children: Vec::new(),
         };
@@ -317,6 +380,8 @@ impl Node {
         }
         self.keys += n.keys;
         self.bytes += n.bytes;
+        self.stale += n.stale;
+        self.stale_bytes += n.stale_bytes;
         sum(&mut self.types, &n.types);
         sum(&mut self.ttl, &n.ttl);
         sum(&mut self.idle, &n.idle);
@@ -327,7 +392,7 @@ impl Node {
 
 /// The prefix a key belongs to: up to [`DEPTH`] parts, with ids folded into `*`.
 /// `user:4821:cart` → `user`, `*`, `cart`; `session:web:a91f07c2` → `session`, `web`.
-fn prefix(key: &str) -> Vec<String> {
+pub(crate) fn prefix(key: &str) -> Vec<String> {
     let mut path: Vec<String> = key.split(':').take(DEPTH).map(|p| if is_id(p) { "*".to_owned() } else { p.to_owned() }).collect();
     while path.last().is_some_and(|p| p == "*") {
         path.pop();
@@ -379,7 +444,7 @@ mod tests {
         let (b, _) = root.at(prefix("cache:page:1"));
         b.seen = 100;
         for bytes in [100, 300] {
-            b.add(&Detail { kind: 0, ttl: 1, idle: Some(0), bytes });
+            b.add(&Detail { kind: 0, ttl: 1, idle: Some(0), uses: None, bytes });
         }
         // A tenth of the keys were seen: 1000 keys of 200 bytes on average.
         let n = root.node(String::new(), 10.0);

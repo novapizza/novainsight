@@ -15,6 +15,7 @@ use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::Serialize;
 
+use crate::doctor::Fix;
 use crate::redis_keys::KeyView;
 
 /// Versions kept per key. The oldest go first.
@@ -142,6 +143,7 @@ impl Store {
              create table if not exists sealed (
                id integer primary key autoincrement, slot blob not null,
                at integer not null, by text not null, changes integer not null, view blob, dump blob);
+             create table if not exists fixes (id integer primary key autoincrement, slot blob not null, fix blob not null);
              create index if not exists sealed_slot on sealed (slot, id);",
         )?;
         // Written with the first secret, and proof of it ever after.
@@ -189,7 +191,7 @@ impl Store {
             }
         };
         let by = by.unwrap_or(if last.is_none() { "First seen" } else { "Another client" });
-        let at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
+        let at = now_ms();
         let view = now.view.as_ref().map(|v| serde_json::to_vec(v).expect("a view is plain data"));
         let (view, dump) = self.seal.close_moment(&slot, at, view.as_deref(), now.dump.as_deref())?;
         tx.execute("insert into sealed (slot, at, by, changes, view, dump) values (?, ?, ?, ?, ?, ?)", params![slot, at, by, changes as i64, view, dump])?;
@@ -217,6 +219,55 @@ impl Store {
         self.db.lock().unwrap().execute("delete from sealed where slot = ?", [self.seal.slot(server, key)])?;
         Ok(())
     }
+}
+
+/// What Doctor changed, so it can be undone later. Encrypted like the rest.
+impl Store {
+    fn seal_fix(&self, slot: &[u8], fix: &Fix) -> Result<Vec<u8>> {
+        self.seal.close(&place(slot, 0, b'f'), &serde_json::to_vec(fix).expect("a fix is plain data"))
+    }
+
+    pub fn add_fix(&self, server: &str, fix: &Fix) -> Result<i64> {
+        // No key is called this: names are hashed with the server's length in front.
+        let slot = self.seal.slot("doctor", server);
+        let sealed = self.seal_fix(&slot, fix)?;
+        let db = self.db.lock().unwrap();
+        db.execute("insert into fixes (slot, fix) values (?, ?)", params![slot, sealed])?;
+        Ok(db.last_insert_rowid())
+    }
+
+    pub fn update_fix(&self, fix: &Fix) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        let slot: Vec<u8> = db.query_row("select slot from fixes where id = ?", [fix.id], |r| r.get(0))?;
+        db.execute("update fixes set fix = ? where id = ?", params![self.seal_fix(&slot, fix)?, fix.id])?;
+        Ok(())
+    }
+
+    pub fn drop_fix(&self, id: i64) -> Result<()> {
+        self.db.lock().unwrap().execute("delete from fixes where id = ?", [id])?;
+        Ok(())
+    }
+
+    /// Fixes that can still be undone, newest first.
+    pub fn fixes(&self, server: &str) -> Result<Vec<Fix>> {
+        let slot = self.seal.slot("doctor", server);
+        let db = self.db.lock().unwrap();
+        let mut q = db.prepare("select id, fix from fixes where slot = ? order by id desc")?;
+        let rows: Vec<(i64, Vec<u8>)> = q.query_map([&slot], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        let mut out = Vec::new();
+        for (id, sealed) in rows {
+            let fix: Fix = serde_json::from_slice(&self.seal.open(&place(&slot, 0, b'f'), &sealed)?).map_err(|_| StoreError::Locked)?;
+            // Once the last key is gone there's nothing left to undo.
+            if fix.from + fix.spread > now_ms() {
+                out.push(Fix { id, ..fix });
+            }
+        }
+        Ok(out)
+    }
+}
+
+pub(crate) fn now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64
 }
 
 /// Encrypts what versions before 2026-12-25 kept as plain text.

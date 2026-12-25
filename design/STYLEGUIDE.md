@@ -19,6 +19,8 @@ Values are in `src/index.css`. The user's data brings the colour, so these appea
 - Version: one saved state of a key. Restore: put a whole version back. Undo: reverse the last write only.
 - Watch: record a key's changes while the app is open.
 - Read only and Allow edits: the two states of a production connection. The button names the state, the dialog names the action.
+- Check: Doctor reading a database. Finding: one thing it noticed. Fix: what Doctor changes itself.
+- Unused: nobody read or wrote the key for 30 days. Never promise that memory "can be freed safely": only the user knows.
 - Keychain: the system's store for secrets, whatever each system calls it.
 
 ## Edits

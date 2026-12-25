@@ -172,7 +172,7 @@ impl Server {
         self.read_only.load(Ordering::Relaxed)
     }
 
-    async fn connect(&self) -> Result<MultiplexedConnection> {
+    pub(crate) async fn connect(&self) -> Result<MultiplexedConnection> {
         let config = AsyncConnectionConfig::new().set_connection_timeout(Some(CONNECT_TIMEOUT)).set_response_timeout(Some(REPLY_TIMEOUT));
         Ok(self.client.get_multiplexed_async_connection_with_config(&config).await?)
     }
@@ -272,7 +272,7 @@ impl Server {
         if exists { view(&mut con, key).await } else { Err(KeyError::Gone) }
     }
 
-    fn guard(&self) -> Result<()> {
+    pub(crate) fn guard(&self) -> Result<()> {
         if self.is_read_only() { Err(KeyError::ReadOnly) } else { Ok(()) }
     }
 
@@ -379,6 +379,7 @@ async fn view(con: &mut MultiplexedConnection, key: &str) -> Result<Option<KeyVi
         c.arg(key);
         c
     };
+    let fits = |length: u64, most: usize| fitting(bytes, length, most);
     match v.kind.as_str() {
         "string" => {
             v.length = 1;
@@ -393,20 +394,20 @@ async fn view(con: &mut MultiplexedConnection, key: &str) -> Result<Option<KeyVi
         }
         "hash" => {
             v.length = len("HLEN").query_async(con).await?;
-            v.rows = pairs(scan_part(con, "HSCAN", key, v.length, 2).await?);
+            v.rows = pairs(scan_part(con, "HSCAN", key, fits(v.length, ROWS), 2).await?);
         }
         "set" => {
             v.length = len("SCARD").query_async(con).await?;
-            v.rows = scan_part(con, "SSCAN", key, v.length, 1).await?.into_iter().map(|m| row(m, Vec::new())).collect();
+            v.rows = scan_part(con, "SSCAN", key, fits(v.length, ROWS), 1).await?.into_iter().map(|m| row(m, Vec::new())).collect();
         }
         "zset" => {
             v.length = len("ZCARD").query_async(con).await?;
-            let flat: Vec<Vec<u8>> = cmd("ZREVRANGE").arg(key).arg(0).arg(ROWS as i64 - 1).arg("WITHSCORES").query_async(con).await?;
+            let flat: Vec<Vec<u8>> = cmd("ZREVRANGE").arg(key).arg(0).arg(fits(v.length, ROWS) as i64 - 1).arg("WITHSCORES").query_async(con).await?;
             v.rows = pairs(flat);
         }
         "list" => {
             v.length = len("LLEN").query_async(con).await?;
-            let items: Vec<Vec<u8>> = cmd("LRANGE").arg(key).arg(0).arg(ROWS as i64 - 1).query_async(con).await?;
+            let items: Vec<Vec<u8>> = cmd("LRANGE").arg(key).arg(0).arg(fits(v.length, ROWS) as i64 - 1).query_async(con).await?;
             v.rows = items.into_iter().enumerate().map(|(i, item)| row(i.to_string().into(), item)).collect();
         }
         "json" if !v.big => {
@@ -418,7 +419,7 @@ async fn view(con: &mut MultiplexedConnection, key: &str) -> Result<Option<KeyVi
         }
         "stream" => {
             v.length = len("XLEN").query_async(con).await?;
-            v.stream = Some(stream(con, key).await?);
+            v.stream = Some(stream(con, key, fits(v.length, ENTRIES)).await?);
         }
         _ => {}
     }
@@ -430,14 +431,25 @@ async fn view(con: &mut MultiplexedConnection, key: &str) -> Result<Option<KeyVi
     Ok(Some(v))
 }
 
-/// The first rows of a hash or set; all of them when it's small.
-async fn scan_part(con: &mut MultiplexedConnection, scan: &str, key: &str, length: u64, width: usize) -> Result<Vec<Vec<u8>>> {
-    let want = (length as usize).min(ROWS) * width;
+/// How many rows to read, so that a reply stays around [`BIG`] at most even when
+/// single rows are huge. Goes by the average row, which is all Redis tells.
+fn fitting(bytes: Option<u64>, length: u64, most: usize) -> usize {
+    let most = most.min(length.max(1) as usize);
+    match bytes {
+        Some(b) => most.min((BIG / (b / length.max(1)).max(1)).max(1) as usize),
+        // The size is a secret to this user: be careful.
+        None => most.min(50),
+    }
+}
+
+/// The first `rows` rows of a hash or set; all of them when it's small.
+async fn scan_part(con: &mut MultiplexedConnection, scan: &str, key: &str, rows: usize, width: usize) -> Result<Vec<Vec<u8>>> {
+    let want = rows * width;
     let mut out: Vec<Vec<u8>> = Vec::with_capacity(want);
     let mut seen = std::collections::HashSet::new();
     let mut cursor = "0".to_owned();
     loop {
-        let (next, part): (String, Vec<Vec<u8>>) = cmd(scan).arg(key).arg(&cursor).arg("COUNT").arg(ROWS).query_async(con).await?;
+        let (next, part): (String, Vec<Vec<u8>>) = cmd(scan).arg(key).arg(&cursor).arg("COUNT").arg(rows).query_async(con).await?;
         // A scan may return a field twice while the key is being resized.
         for item in part.chunks_exact(width) {
             if out.len() < want && seen.insert(item[0].clone()) {
@@ -502,8 +514,8 @@ fn flatten(path: String, v: &RawValue, rows: &mut Vec<Row>, length: &mut u64) {
     }
 }
 
-async fn stream(con: &mut MultiplexedConnection, key: &str) -> Result<Stream> {
-    let entries: Vec<(String, Vec<Vec<u8>>)> = cmd("XREVRANGE").arg(key).arg("+").arg("-").arg("COUNT").arg(ENTRIES).query_async(con).await?;
+async fn stream(con: &mut MultiplexedConnection, key: &str, most: usize) -> Result<Stream> {
+    let entries: Vec<(String, Vec<Vec<u8>>)> = cmd("XREVRANGE").arg(key).arg("+").arg("-").arg("COUNT").arg(most).query_async(con).await?;
     let groups: Vec<HashMap<String, redis::Value>> = cmd("XINFO").arg("GROUPS").arg(key).query_async(con).await?;
     let entries = entries.into_iter().map(|(id, f)| Entry { id, fields: pairs(f).into_iter().map(|r| (r.id, r.value)).collect() }).collect();
     let int = |g: &HashMap<String, redis::Value>, k: &str| match g.get(k) {
@@ -593,13 +605,23 @@ fn queue(p: &mut Pipeline, key: &str, kind: &str, c: &Change) -> Result<()> {
 }
 
 /// Escapes what Redis reads as a pattern.
-fn literal(text: &str) -> String {
+pub(crate) fn literal(text: &str) -> String {
     text.chars().flat_map(|c| if matches!(c, '*' | '?' | '[' | ']' | '\\' | '^') { vec!['\\', c] } else { vec![c] }).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn huge_rows_are_read_a_few_at_a_time() {
+        assert_eq!(fitting(Some(3000), 100, ROWS), 100, "small keys are read whole");
+        assert_eq!(fitting(Some(50_000_000), 1_000_000, ROWS), ROWS, "many small rows");
+        assert_eq!(fitting(Some(100 << 20), 100, ROWS), 4, "1 MB each");
+        assert_eq!(fitting(Some(500 << 20), 2, ROWS), 1);
+        assert_eq!(fitting(None, 9000, ROWS), 50);
+        assert_eq!(fitting(Some(0), 0, ROWS), 1);
+    }
 
     #[test]
     fn json_keeps_order_paths_and_digits() {

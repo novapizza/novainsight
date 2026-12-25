@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod connections;
+mod doctor;
 mod keys;
 mod map;
 mod past;
@@ -22,6 +23,7 @@ fn main() {
             app.manage(keys::Keys::new(Arc::new(store), kept));
             app.manage(connections::Book::new(dir.join("connections.json"), Box::new(vault::Keychain(SERVICE))));
             app.manage(map::Running::default());
+            app.manage(doctor::Jobs::default());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -40,6 +42,11 @@ fn main() {
             keys::watch,
             keys::clear_history,
             keys::history_kept,
+            doctor::check_up,
+            doctor::fixes,
+            doctor::expire_under,
+            doctor::undo_expire,
+            doctor::stop_job,
             connections::connections,
             connections::save_connection,
             connections::delete_connection,
