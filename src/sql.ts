@@ -1,3 +1,4 @@
+import type { Engine } from "./api";
 import type { Column, Link, Row, Schema, Table } from "./sqlApi";
 
 export interface Range {
@@ -5,8 +6,16 @@ export interface Range {
   to: number;
 }
 
-/** The statements in a text, without the semicolons that end them. */
-export function statements(text: string): Range[] {
+/** The schema whose tables need no prefix. */
+export const mainSchema = (engine: Engine) => (engine === "sqlserver" ? "dbo" : "public");
+
+/** The statements in a text, without the semicolons that end them. On SQL
+ *  Server, lines with GO end a batch. A batch that declares variables or holds
+ *  blocks stays whole: its parts mean nothing alone. */
+export function statements(text: string, engine: Engine = "postgres"): Range[] {
+  const ms = engine === "sqlserver";
+  let batch = 0; // where in `out` the current batch begins
+  let words: string[] = [];
   const out: Range[] = [];
   let start = -1; // where the statement's first real character is
   let end = 0;
@@ -19,10 +28,23 @@ export function statements(text: string): Range[] {
     if (start >= 0) out.push({ from: start, to: end });
     start = -1;
   };
+  const finishBatch = () => {
+    finish();
+    if (out.length - batch > 1 && isWhole(words)) out.splice(batch, out.length, { from: out[batch].from, to: out.at(-1)!.to });
+    batch = out.length;
+    words = [];
+  };
   while (i < text.length) {
     const c = text[i];
-    if (/\s/.test(c)) i++;
-    else if (text.startsWith("--", i)) i = skipTo("\n", i);
+    const go = ms && (i === 0 || text[i - 1] === "\n") ? /^[^\S\n]*go(?:[^\S\n]+\d+)?[^\S\n]*(?:--.*)?(?:\n|$)/i.exec(text.slice(i, i + 200)) : null;
+    if (go) {
+      finishBatch();
+      i += go[0].length;
+    } else if (/\s/.test(c)) i++;
+    else if (text.startsWith("--", i)) {
+      const e = text.slice(i).search(/[\n\r]/);
+      i = e < 0 ? text.length : i + e;
+    }
     else if (text.startsWith("/*", i)) {
       // PostgreSQL's comments nest.
       let depth = 1;
@@ -35,15 +57,20 @@ export function statements(text: string): Range[] {
       i++;
     } else {
       if (start < 0) start = i;
-      const dollar = c === "$" ? /^\$(?:[A-Za-z_\u0080-\uffff][\w\u0080-\uffff]*)?\$/.exec(text.slice(i, i + 80)) : null;
+      const dollar = !ms && c === "$" ? /^\$(?:[A-Za-z_\u0080-\uffff][\w\u0080-\uffff]*)?\$/.exec(text.slice(i, i + 80)) : null;
       if (dollar) i = skipTo(dollar[0], i + dollar[0].length);
-      else if (c === '"') i = skipTo('"', i + 1);
+      else if (ms && c === "[") {
+        // Doubled, the bracket stands for itself.
+        i = skipTo("]", i + 1);
+        while (text[i] === "]") i = skipTo("]", i + 1);
+      } else if (c === '"') i = skipTo('"', i + 1);
       else if (c === "'") i = skipTo("'", i + 1);
       else if (/[\w\u0080-\uffff]/.test(c)) {
         const word = /^[\w$\u0080-\uffff]+/.exec(text.slice(i))![0];
         i += word.length;
+        words.push(word.toLowerCase());
         // In E'…' a backslash can hide a quote.
-        if (/^e$/i.test(word) && text[i] === "'") {
+        if (!ms && /^e$/i.test(word) && text[i] === "'") {
           for (i++; i < text.length && text[i] !== "'"; i++) if (text[i] === "\\") i++;
           i = Math.min(i + 1, text.length);
         }
@@ -51,23 +78,47 @@ export function statements(text: string): Range[] {
       end = i;
     }
   }
-  finish();
+  finishBatch();
   return out;
 }
 
+const OBJECT = /^(table|view|procedure|proc|function|trigger|index|schema|type|user|role|database|constraint|column|sequence|synonym|statistics)$/;
+/** Whether a SQL Server batch only works as a whole. */
+const isWhole = (words: string[]) =>
+  words.some((w, i) => {
+    const next = words[i + 1] ?? "";
+    if (w === "declare" || w === "while") return true;
+    if (w === "begin") return !/^(tran|transaction|distributed)$/.test(next);
+    // Not the one in `drop table if exists`.
+    if (w === "if") return !OBJECT.test(words[i - 1] ?? "");
+    if (w === "create" || w === "alter") return /^(proc|procedure|function|trigger)$/.test(next === "or" ? (words[i + 3] ?? "") : next);
+    return false;
+  });
+
 /** The statement the cursor is in, or just behind. */
-export const statementAt = (text: string, at: number): Range | undefined => {
-  const all = statements(text);
+export const statementAt = (text: string, at: number, engine: Engine = "postgres"): Range | undefined => {
+  const all = statements(text, engine);
   return all.filter((s) => s.from <= at).at(-1) ?? all[0];
 };
 
-/** PostgreSQL counts characters from 1, JavaScript counts UTF-16 units from 0. */
+/** The server counts characters from 1, JavaScript counts UTF-16 units from 0. */
 export const offsetOf = (sql: string, position: number) => [...sql].slice(0, position - 1).join("").length;
 
 const RESERVED = new Set("all analyse analyze and any array as asc asymmetric authorization binary both case cast check collate collation column concurrently constraint create cross current_catalog current_date current_role current_schema current_time current_timestamp current_user default deferrable desc distinct do else end except false fetch for foreign freeze from full grant group having ilike in initially inner intersect into is isnull join lateral leading left like limit localtime localtimestamp natural not notnull null offset on only or order outer overlaps placing primary references returning right select session_user similar some symmetric system_user table tablesample then to trailing true union unique user using variadic verbose when where window with".split(" "));
-export const ident = (name: string) => (/^[a-z_][a-z0-9_]*$/.test(name) && !RESERVED.has(name) ? name : `"${name.replaceAll('"', '""')}"`);
-export const tableName = (t: Table) => (t.schema === "public" ? ident(t.name) : `${ident(t.schema)}.${ident(t.name)}`);
-const literal = (value: string, type: string) => (/^(small|big)?int|^numeric|^real|^double/.test(type) && /^-?\d+(\.\d+)?$/.test(value) ? value : `'${value.replaceAll("'", "''")}'`);
+const RESERVED_MS = new Set("add all alter and any as asc authorization backup begin between break browse bulk by cascade case check checkpoint close clustered coalesce collate column commit compute constraint contains containstable continue convert create cross current current_date current_time current_timestamp current_user cursor database dbcc deallocate declare default delete deny desc disk distinct distributed double drop dump else end errlvl escape except exec execute exists exit external fetch file fillfactor for foreign freetext freetexttable from full function goto grant group having holdlock identity identity_insert identitycol if in index inner insert intersect into is join key kill left like lineno load merge national nocheck nonclustered not null nullif of off offsets on open opendatasource openquery openrowset openxml option or order outer over percent pivot plan precision primary print proc procedure public raiserror read readtext reconfigure references replication restore restrict return revert revoke right rollback rowcount rowguidcol rule save schema securityaudit select semantickeyphrasetable session_user set setuser shutdown some statistics system_user table tablesample textsize then to top tran transaction trigger truncate try_convert tsequal union unique unpivot update updatetext use user values varying view waitfor when where while with within writetext".split(" "));
+export function ident(name: string, engine: Engine = "postgres") {
+  if (engine === "sqlserver") return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && !RESERVED_MS.has(name.toLowerCase()) ? name : `[${name.replaceAll("]", "]]")}]`;
+  return /^[a-z_][a-z0-9_]*$/.test(name) && !RESERVED.has(name) ? name : `"${name.replaceAll('"', '""')}"`;
+}
+export const tableName = (t: Table, engine: Engine = "postgres") => (t.schema === mainSchema(engine) ? ident(t.name, engine) : `${ident(t.schema, engine)}.${ident(t.name, engine)}`);
+/** A look at a table's first rows. */
+export const firstRows = (t: Table, engine: Engine) => (engine === "sqlserver" ? `select top (100) *\nfrom ${tableName(t, engine)}` : `select *\nfrom ${tableName(t, engine)}\nlimit 100`);
+function literal(value: string, type: string, engine: Engine) {
+  if (/^(small|big|tiny)?int|^numeric|^decimal|^real|^double|^float|money$/.test(type) && /^-?\d+(\.\d+)?$/.test(value)) return value;
+  if (engine === "sqlserver" && /binary|^timestamp/.test(type) && /^0x[0-9A-F]*$/i.test(value)) return value;
+  // Without the N, letters outside the server's own code page would be lost.
+  return `${engine === "sqlserver" && /^n/.test(type) ? "N" : ""}'${value.replaceAll("'", "''")}'`;
+}
 
 /** One stop on a walk through the data: a row, by its key. */
 export interface Step {
@@ -131,9 +182,10 @@ export function startAt(way: Way, column: number, columns: Column[], row: Row, s
 }
 
 /** The same walk as one query. */
-export function trailSql(steps: Step[], schema: Schema): string {
+export function trailSql(steps: Step[], schema: Schema, engine: Engine = "postgres"): string {
   if (!steps.length) return "";
-  const name = (t: number, num: number) => ident(byId(schema, t)?.columns.find((c) => c.num === num)?.name ?? "?");
+  const name = (t: number, num: number) => ident(byId(schema, t)?.columns.find((c) => c.num === num)?.name ?? "?", engine);
+  const from = (t: Table | undefined) => (t ? tableName(t, engine) : "?");
   const lines = [`select t${steps.length}.*`];
   const where: string[] = [];
   steps.forEach((s, i) => {
@@ -142,17 +194,17 @@ export function trailSql(steps: Step[], schema: Schema): string {
     if (s.via) {
       const { link, back } = s.via;
       const [mine, theirs] = back ? [link.fromColumns, link.toColumns] : [link.toColumns, link.fromColumns];
-      lines.push(`join ${t ? tableName(t) : "?"} ${me} on ${mine.map((n, k) => `${me}.${name(s.table, n)} = t${i}.${name(steps[i - 1].table, theirs[k])}`).join(" and ")}`);
-    } else lines.push(`from ${t ? tableName(t) : "?"} ${me}`);
+      lines.push(`join ${from(t)} ${me} on ${mine.map((n, k) => `${me}.${name(s.table, n)} = t${i}.${name(steps[i - 1].table, theirs[k])}`).join(" and ")}`);
+    } else lines.push(`from ${from(t)} ${me}`);
     // Following a foreign key leads to one row. The other way there can be many.
-    if (!s.via || s.via.back) s.columns.forEach((n, k) => where.push(`${me}.${name(s.table, n)} = ${literal(s.values[k], t?.columns.find((c) => c.num === n)?.type ?? "text")}`));
+    if (!s.via || s.via.back) s.columns.forEach((n, k) => where.push(`${me}.${name(s.table, n)} = ${literal(s.values[k], t?.columns.find((c) => c.num === n)?.type ?? "text", engine)}`));
   });
   return [...lines, `where ${where.join("\n  and ")}`].join("\n");
 }
 
 /** The column that says what a row is, to show beside its id. */
 export function nameColumn(t: Table | undefined) {
-  const texts = t?.columns.filter((c) => /^(text|character|citext)/.test(c.type)) ?? [];
+  const texts = t?.columns.filter((c) => /^(text|n?varchar|n?char|citext)/.test(c.type)) ?? [];
   for (const wanted of [/^(name|title|label)$/i, /^(full_?|display_?|user_?)name$/i, /_(name|title)$/i, /^(email|sku|code|slug)$/i]) {
     const c = texts.find((x) => wanted.test(x.name));
     if (c) return c;

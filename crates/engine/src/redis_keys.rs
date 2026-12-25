@@ -33,7 +33,7 @@ const WATCH_EVERY: Duration = Duration::from_secs(1);
 
 #[derive(Debug, thiserror::Error)]
 pub enum KeyError {
-    #[error("This address can’t be used. Enter one like redis://host:6379/0 or postgres://user@host/database.")]
+    #[error("This address can’t be used. Enter one like redis://host:6379/0, postgres://user@host/database or sqlserver://user@host/database.")]
     Address,
     #[error("Couldn’t reach Redis. {0}")]
     Redis(#[from] redis::RedisError),

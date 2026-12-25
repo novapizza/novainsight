@@ -6,7 +6,7 @@ import { Editor, type EditorHandle, runKey } from "./Editor";
 import { count } from "./format";
 import { Grid } from "./Grid";
 import { ACCENT_BUTTON, BUTTON, Confirm, FIELD, type Message, ReadOnly, ROW } from "./parts";
-import { nameColumn, offsetOf, outcomeText, startAt, type Step, tableName, ways } from "./sql";
+import { firstRows, nameColumn, offsetOf, outcomeText, startAt, type Step, ways } from "./sql";
 import { type Column, type Row, type Schema, sqlApi, type SqlError, type Table, type Transaction } from "./sqlApi";
 import { Trail } from "./Trail";
 
@@ -95,13 +95,12 @@ export function Query({ connection, sidebar, onTransaction, say }: Props) {
     }).then((o) => {
       if (mine !== run.current) return;
       setRunning(false);
-      // Rows may still be on their way, but the columns come first.
-      const hasColumns = o.truncated || got !== null || /^\s*(select|table|values|show|explain)\b/i.test(what.sql);
-      if (!hasColumns) setResult(null), setTrail(null);
-      setStatus(outcomeText(what.sql, o, hasColumns));
+      // Asked of the outcome, because the columns may still be on their way.
+      if (!o.hasColumns) setResult(null), setTrail(null);
+      setStatus(outcomeText(what.sql, o, o.hasColumns));
       setNotices([...o.notices, ...(o.cut ? ["Values over 64 KB were cut."] : [])]);
       setTransaction(o.transaction);
-      if (/^\s*(create|alter|drop|comment|rollback)\b/i.test(what.sql)) void load(db.id);
+      if (/\b(create|alter|drop|comment|rollback|sp_rename)\b/i.test(what.sql)) void load(db.id);
     }, (raw) => {
       if (mine !== run.current) return;
       const e = asError(raw);
@@ -121,7 +120,7 @@ export function Query({ connection, sidebar, onTransaction, say }: Props) {
   };
   const openTable = (t: Table) => {
     if (!db || running || !editor.current) return;
-    const sql = `select *\nfrom ${tableName(t)}\nlimit 100`;
+    const sql = firstRows(t, connection.engine);
     const put = editor.current.put(sql, written.current);
     written.current = sql;
     start(put);
@@ -203,7 +202,7 @@ export function Query({ connection, sidebar, onTransaction, say }: Props) {
         <div className="flex flex-1 items-center justify-center p-6"><p role="alert" className="max-w-lg rounded-lg border border-line bg-danger-subtle px-3 py-2 text-fg select-text">{failed}</p></div>
       ) : (
         <>
-          <Editor ref={editor} text={drafts.get(connection.url) ?? ""} schema={schema} onChange={(t) => drafts.set(connection.url, t)} onRun={() => start(editor.current?.chosen() ?? null)} onStop={stop} />
+          <Editor ref={editor} engine={connection.engine} text={drafts.get(connection.url) ?? ""} schema={schema} onChange={(t) => drafts.set(connection.url, t)} onRun={() => start(editor.current?.chosen() ?? null)} onStop={stop} />
           {error && (
             <div role="alert" className="shrink-0 border-b border-line bg-danger-subtle px-4 py-2.5 text-fg select-text">
               <p>{error.message}</p>
@@ -217,7 +216,7 @@ export function Query({ connection, sidebar, onTransaction, say }: Props) {
             <div className="flex flex-1 items-center justify-center p-6 text-center">{running || error || status ? "" : "Pick a table, or write a query"}</div>
           )}
           {trail && db && schema ? (
-            <Trail db={db.id} schema={schema} steps={trail.steps} onSteps={(steps) => setTrail(steps.length ? { ...trail, steps } : null)} onCopy={(sql) => void copy(sql, "Trail copied")} />
+            <Trail db={db.id} engine={connection.engine} schema={schema} steps={trail.steps} onSteps={(steps) => setTrail(steps.length ? { ...trail, steps } : null)} onCopy={(sql) => void copy(sql, "Trail copied")} />
           ) : (
             linked.some(Boolean) && result!.rows.length > 0 && <p className="shrink-0 border-t border-line bg-toolbar px-3.5 py-2">Click an underlined value, or press Enter on it, to walk to the row it points at.</p>
           )}

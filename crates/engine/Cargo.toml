@@ -21,6 +21,4 @@ tokio-postgres = "0.7.19"
 postgres-native-tls = "0.5.3"
 native-tls = "0.2.18"
 futures-util = "0.3.34"
-
-[dev-dependencies]
 mssql-tds = "0.5.0"

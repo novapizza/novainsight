@@ -4,4 +4,6 @@ pub mod doctor;
 pub mod history;
 pub mod postgres;
 pub mod redis_keys;
+pub mod sql;
+pub mod sqlserver;
 pub mod redis_map;

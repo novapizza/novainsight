@@ -1,13 +1,14 @@
 import { autocompletion, closeBrackets, closeBracketsKeymap, completionKeymap } from "@codemirror/autocomplete";
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
-import { PostgreSQL, sql } from "@codemirror/lang-sql";
+import { MSSQL, PostgreSQL, sql } from "@codemirror/lang-sql";
 import { bracketMatching, HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { setDiagnostics } from "@codemirror/lint";
 import { Compartment, EditorState, RangeSetBuilder } from "@codemirror/state";
 import { Decoration, type DecorationSet, EditorView, keymap, placeholder, ViewPlugin, type ViewUpdate } from "@codemirror/view";
 import { tags } from "@lezer/highlight";
 import { type Ref, useEffect, useImperativeHandle, useRef } from "react";
-import { statementAt, statements } from "./sql";
+import type { Engine } from "./api";
+import { mainSchema, statementAt, statements } from "./sql";
 import type { Schema } from "./sqlApi";
 
 export const runKey = /mac/i.test(navigator.platform) ? "⌘ ↵" : "Ctrl ↵";
@@ -35,7 +36,7 @@ const theme = EditorView.theme({
 });
 
 /** Marks the statement that would run, when there's more than one. */
-const now = ViewPlugin.fromClass(
+const now = (engine: Engine) => ViewPlugin.fromClass(
   class {
     marks: DecorationSet;
     constructor(view: EditorView) {
@@ -47,7 +48,7 @@ const now = ViewPlugin.fromClass(
     mark({ state }: EditorView) {
       const b = new RangeSetBuilder<Decoration>();
       const text = state.doc.toString();
-      const s = state.selection.main.empty && statements(text).length > 1 ? statementAt(text, state.selection.main.head) : undefined;
+      const s = state.selection.main.empty && statements(text, engine).length > 1 ? statementAt(text, state.selection.main.head, engine) : undefined;
       if (s) for (let l = state.doc.lineAt(s.from); ; l = state.doc.line(l.number + 1)) {
         b.add(l.from, l.from, Decoration.line({ class: "cm-now" }));
         if (l.to >= s.to) break;
@@ -70,6 +71,7 @@ export interface EditorHandle {
 
 interface Props {
   ref: Ref<EditorHandle>;
+  engine: Engine;
   text: string;
   schema: Schema | null;
   onChange: (text: string) => void;
@@ -77,13 +79,13 @@ interface Props {
   onStop: () => void;
 }
 
-const language = (schema: Schema | null) => {
+const language = (schema: Schema | null, engine: Engine) => {
   const names: Record<string, Record<string, string[]>> = {};
   for (const t of schema?.tables ?? []) (names[t.schema] ??= {})[t.name] = t.columns.map((c) => c.name);
-  return sql({ dialect: PostgreSQL, schema: names, defaultSchema: "public" });
+  return sql({ dialect: engine === "sqlserver" ? MSSQL : PostgreSQL, schema: names, defaultSchema: mainSchema(engine) });
 };
 
-export function Editor({ ref, text, schema, onChange, onRun, onStop }: Props) {
+export function Editor({ ref, engine, text, schema, onChange, onRun, onStop }: Props) {
   const box = useRef<HTMLDivElement>(null);
   const view = useRef<EditorView>(null);
   const names = useRef(new Compartment());
@@ -107,10 +109,10 @@ export function Editor({ ref, text, schema, onChange, onRun, onStop }: Props) {
           EditorView.lineWrapping,
           EditorView.contentAttributes.of({ "aria-label": "SQL", spellcheck: "false" }),
           placeholder(`Write SQL, then press ${runKey}`),
-          names.current.of(language(null)),
+          names.current.of(language(null, engine)),
           syntaxHighlighting(colours),
           theme,
-          now,
+          now(engine),
           EditorView.updateListener.of((u) => u.docChanged && latest.current.onChange(u.state.doc.toString())),
         ],
       }),
@@ -120,7 +122,7 @@ export function Editor({ ref, text, schema, onChange, onRun, onStop }: Props) {
     return () => v.destroy();
   }, []);
 
-  useEffect(() => view.current?.dispatch({ effects: names.current.reconfigure(language(schema)) }), [schema]);
+  useEffect(() => view.current?.dispatch({ effects: names.current.reconfigure(language(schema, engine)) }), [schema, engine]);
 
   useImperativeHandle(ref, () => ({
     chosen() {
@@ -128,8 +130,8 @@ export function Editor({ ref, text, schema, onChange, onRun, onStop }: Props) {
       const text = state.doc.toString();
       const s = state.selection.main;
       // Without the semicolon at the end, which isn't another statement.
-      const range = s.empty ? statementAt(text, s.head) : (() => {
-        const inside = statements(text.slice(s.from, s.to));
+      const range = s.empty ? statementAt(text, s.head, engine) : (() => {
+        const inside = statements(text.slice(s.from, s.to), engine);
         return inside.length ? { from: s.from + inside[0].from, to: s.from + inside.at(-1)!.to } : undefined;
       })();
       return range ? { sql: text.slice(range.from, range.to), from: range.from } : null;
@@ -140,7 +142,7 @@ export function Editor({ ref, text, schema, onChange, onRun, onStop }: Props) {
       const alone = !text.trim() || text === old;
       const before = alone ? "" : `${text.trimEnd().replace(/;?$/, ";")}\n\n`;
       // A comment on the last line would swallow the semicolon.
-      const safe = alone || statements(`${before}${add}`).length > statements(text).length ? before : `${text.trimEnd()}\n;\n\n`;
+      const safe = alone || statements(`${before}${add}`, engine).length > statements(text, engine).length ? before : `${text.trimEnd()}\n${engine === "sqlserver" ? "GO" : ";"}\n\n`;
       v.dispatch({ changes: { from: 0, to: v.state.doc.length, insert: safe + add }, selection: { anchor: safe.length + add.length }, scrollIntoView: true });
       return { sql: add, from: safe.length };
     },
@@ -152,7 +154,7 @@ export function Editor({ ref, text, schema, onChange, onRun, onStop }: Props) {
       v.dispatch(setDiagnostics(v.state, [{ from, to, severity: "error", message }]), { selection: { anchor: from }, scrollIntoView: true });
     },
     focus: () => view.current?.focus(),
-  }), []);
+  }), [engine]);
 
   return <div ref={box} className="shrink-0 border-b border-line bg-content select-text" />;
 }

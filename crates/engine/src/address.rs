@@ -17,9 +17,13 @@ pub fn is_postgres(url: &str) -> bool {
     url.starts_with("postgres://") || url.starts_with("postgresql://")
 }
 
+pub fn is_sql_server(url: &str) -> bool {
+    url.starts_with("sqlserver://") || url.starts_with("mssql://")
+}
+
 /// The query parameter that can hold the password.
 fn parameter(url: &str) -> &'static str {
-    if is_postgres(url) { "password" } else { "pass" }
+    if is_postgres(url) || is_sql_server(url) { "password" } else { "pass" }
 }
 
 fn plain(text: &str) -> Result<String, KeyError> {
@@ -27,7 +31,9 @@ fn plain(text: &str) -> Result<String, KeyError> {
 }
 
 pub fn split(text: &str) -> Result<Address, KeyError> {
-    let mut url = Url::parse(text.trim()).map_err(|_| KeyError::Address)?;
+    let text = text.trim();
+    let converted = crate::sqlserver::from_connection_string(text);
+    let mut url = Url::parse(converted.as_deref().unwrap_or(text)).map_err(|_| KeyError::Address)?;
     let mut password = url.password().map(plain).transpose()?;
     if password.is_some() {
         url.set_password(None).map_err(|()| KeyError::Address)?;
@@ -46,6 +52,8 @@ pub fn split(text: &str) -> Result<Address, KeyError> {
     let url = url.to_string();
     if is_postgres(&url) {
         crate::postgres::config(&url).map_err(|_| KeyError::Address)?;
+    } else if is_sql_server(&url) {
+        crate::sqlserver::target(&url).map_err(|_| KeyError::Address)?;
     } else {
         redis::Client::open(url.as_str()).map_err(|_| KeyError::Address)?;
     }
@@ -109,6 +117,19 @@ mod tests {
         assert!(!same_server("postgres://ada@db.example/shop?sslmode=verify-full", "postgres://ada@db.example/shop"), "weaker encryption");
         assert!(!same_server("postgres://ada@db.example/shop", "postgres://ada@db.example/shop?host=evil.example"));
         assert!(split("postgres://ada@db.example/shop?sslmode=maybe").is_err());
+    }
+
+    #[test]
+    fn sql_server_connection_strings_become_addresses() {
+        let a = split("Server=tcp:db.example,1444;Initial Catalog=Billing;User Id=ada;Password='p;w=1';Encrypt=True;TrustServerCertificate=true;MultipleActiveResultSets=False").unwrap();
+        assert_eq!((a.url.as_str(), a.password.as_deref()), ("sqlserver://ada@db.example:1444/Billing?encrypt=True&trustServerCertificate=true", Some("p;w=1")));
+        let a = split(r"Data Source=.\SQLEXPRESS;Database=My Shop;Integrated Security=SSPI").unwrap();
+        assert_eq!((a.url.as_str(), a.password), ("sqlserver://localhost/My%20Shop?instance=SQLEXPRESS", None));
+        assert!(split("Server=db;Authentication=Active Directory Default").is_err(), "not something to drop in silence");
+        let a = split("sqlserver://sa:x%2Fy@db.example/Billing").unwrap();
+        assert_eq!((a.url.as_str(), a.password.as_deref()), ("sqlserver://sa@db.example/Billing", Some("x/y")));
+        assert!(!same_server("sqlserver://sa@db.example/Billing", "sqlserver://sa@db.example/Billing?trustServerCertificate=true"));
+        assert!(split("sqlserver://sa@db.example/Billing?encrypt=maybe").is_err() && split("sqlserver://sa@db.example/Billing?wat=1").is_err());
     }
 
     #[test]

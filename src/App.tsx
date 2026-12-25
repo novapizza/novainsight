@@ -105,7 +105,7 @@ export function App() {
   /** Where the user wants to go while a transaction is open. */
   const [leaving, setLeaving] = useState<Connection | null>(null);
   const redis = current?.engine === "redis" ? current : null;
-  const sql = current?.engine === "postgres" ? current : null;
+  const sql = current && current.engine !== "redis" ? current : null;
   const closeMessage = useCallback(() => setMessage(null), []);
 
   useEffect(() => {

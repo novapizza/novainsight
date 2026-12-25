@@ -1,5 +1,6 @@
 import { ArrowRight, Copy, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import type { Engine } from "./api";
 import { count } from "./format";
 import { BUTTON, ICON_BUTTON } from "./parts";
 import { describe, nameColumn, sameStep, type Step, trailSql } from "./sql";
@@ -111,11 +112,11 @@ function Card({ db, schema, step, next, last, onGo }: CardProps) {
   );
 }
 
-export function Trail({ db, schema, steps, onSteps, onCopy }: { db: number; schema: Schema; steps: Step[]; onSteps: (s: Step[]) => void; onCopy: (sql: string) => void }) {
+export function Trail({ db, engine, schema, steps, onSteps, onCopy }: { db: number; engine: Engine; schema: Schema; steps: Step[]; onSteps: (s: Step[]) => void; onCopy: (sql: string) => void }) {
   const end = useRef<HTMLDivElement>(null);
   // `void`: newer browsers return a promise, which React would take for a cleanup.
   useEffect(() => void end.current?.scrollIntoView({ inline: "end", block: "nearest" }), [steps]);
-  const sql = trailSql(steps, schema);
+  const sql = trailSql(steps, schema, engine);
   return (
     <section aria-label="Follow the data" className="shrink-0 border-t border-line bg-toolbar p-3.5 pt-2.5">
       <div className="flex items-center gap-3">
