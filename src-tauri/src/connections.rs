@@ -1,15 +1,20 @@
-//! Saved connections. The file holds everything but the passwords, which are in
-//! the system's keychain and never go back to the window.
+//! Saved connections, encrypted in the same file as history. The passwords are
+//! in the system's keychain instead, and never go back to the window.
 
+use std::io::ErrorKind;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use nova_engine::address::{Safety, join, safety, same_server, split};
+use nova_engine::history::Store;
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
 use crate::queries::Queries;
 use crate::vault::Vault;
+
+/// What the list is called in the store.
+const NAME: &str = "connections";
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -42,10 +47,13 @@ pub struct Entry {
 }
 
 pub struct Book {
-    path: PathBuf,
+    store: Arc<Store>,
+    in_memory: bool,
+    /// The plain file of earlier versions.
+    old: PathBuf,
     vault: Box<dyn Vault>,
-    /// Held while the file is read and written.
-    turn: Mutex<()>,
+    /// Held while the list is read and written. True once the old file is dealt with.
+    turn: Mutex<bool>,
 }
 
 fn secret(id: &str) -> String {
@@ -53,35 +61,65 @@ fn secret(id: &str) -> String {
 }
 
 impl Book {
-    pub fn new(path: PathBuf, vault: Box<dyn Vault>) -> Self {
-        Self { path, vault, turn: Mutex::default() }
+    /// `in_memory` says the store forgets everything when the app closes.
+    pub fn new(store: Arc<Store>, in_memory: bool, old: PathBuf, vault: Box<dyn Vault>) -> Self {
+        Self { store, in_memory, old, vault, turn: Mutex::default() }
     }
 
-    fn read(&self) -> Result<Vec<Saved>> {
-        match std::fs::read(&self.path) {
-            // A damaged file is left alone, or saving would wipe what's in it.
-            Ok(text) => serde_json::from_slice(&text).map_err(|e| format!("{} is damaged: {e}", self.path.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(e) => Err(format!("{} can’t be read: {e}", self.path.display())),
+    fn read(&self, moved: &mut bool) -> Result<Vec<Saved>> {
+        let mut list: Vec<Saved> = match self.store.kept(NAME).map_err(|e| e.to_string())? {
+            Some(json) => serde_json::from_slice(&json).map_err(|e| format!("Your saved connections are damaged: {e}"))?,
+            None => Vec::new(),
+        };
+        if !*moved {
+            self.move_old(&mut list)?;
+            *moved = true;
         }
+        Ok(list)
     }
 
     fn write(&self, list: &[Saved]) -> Result<()> {
-        // Swapped in whole, so a crash can't leave half a file.
-        let new = self.path.with_extension("json.new");
-        std::fs::write(&new, serde_json::to_vec_pretty(list).expect("plain data"))
-            .and_then(|()| std::fs::rename(&new, &self.path))
-            .map_err(|e| format!("{} can’t be written: {e}", self.path.display()))
+        self.store.keep(NAME, &serde_json::to_vec(list).expect("plain data")).map_err(|e| format!("Your connections can’t be saved: {e}"))
+    }
+
+    /// Takes over the plain file that versions before 2026-12-26 kept, and
+    /// deletes it once its connections are safely encrypted.
+    fn move_old(&self, list: &mut Vec<Saved>) -> Result<()> {
+        let old = self.old.display();
+        match std::fs::read(&self.old) {
+            Ok(text) => {
+                // A damaged file is left alone, or what's in it would be lost.
+                let found: Vec<Saved> = serde_json::from_slice(&text).map_err(|e| format!("{old} is damaged: {e}"))?;
+                let new: Vec<Saved> = found.into_iter().filter(|f| list.iter().all(|c| c.id != f.id)).collect();
+                if !new.is_empty() {
+                    list.extend(new);
+                    self.write(list)?;
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{old} can’t be read: {e}")),
+        }
+        if self.in_memory {
+            return Ok(());
+        }
+        // A crash while saving could leave the second one.
+        for path in [&self.old, &self.old.with_extension("json.new")] {
+            match std::fs::remove_file(path) {
+                Err(e) if e.kind() != ErrorKind::NotFound => return Err(format!("Your connections are encrypted now, but the old readable file {} can’t be deleted: {e}", path.display())),
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     pub fn list(&self) -> Result<Vec<Saved>> {
-        let _turn = self.turn.lock().unwrap();
-        self.read()
+        let mut moved = self.turn.lock().unwrap();
+        self.read(&mut moved)
     }
 
     pub fn save(&self, entry: Entry) -> Result<Saved> {
-        let _turn = self.turn.lock().unwrap();
-        let mut list = self.read()?;
+        let mut moved = self.turn.lock().unwrap();
+        let mut list = self.read(&mut moved)?;
         let address = split(&entry.address).map_err(|e| e.to_string())?;
         // One typed in its own field wins over one inside the address.
         let password = entry.password.filter(|p| !p.is_empty() || address.password.is_none()).or(address.password);
@@ -115,7 +153,7 @@ impl Book {
             None => list.push(saved.clone()),
         }
         if let Err(e) = self.write(&list) {
-            // Put the keychain back to match the file.
+            // Put the keychain back to match the list.
             if password.is_some() {
                 let _ = match before {
                     Some(p) => self.vault.set(&secret(&saved.id), &p),
@@ -128,8 +166,8 @@ impl Book {
     }
 
     pub fn delete(&self, id: &str) -> Result<()> {
-        let _turn = self.turn.lock().unwrap();
-        let mut list = self.read()?;
+        let mut moved = self.turn.lock().unwrap();
+        let mut list = self.read(&mut moved)?;
         // The password goes first: a failure then leaves the connection to try again with.
         self.vault.delete(&secret(id)).map_err(|e| format!("Your system’s keychain didn’t remove the password: {e}"))?;
         list.retain(|c| c.id != id);
@@ -183,12 +221,24 @@ pub async fn delete_connection(id: String, book: State<'_, Book>, queries: State
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
+
     use crate::vault::tests::Fake;
 
-    fn book(name: &str, vault: impl Vault + 'static) -> Book {
-        let path = std::env::temp_dir().join(format!("nova-book-{name}-{}.json", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        Book::new(path, Box::new(vault))
+    fn dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("nova-book-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn on_disk(dir: &Path, vault: impl Vault + 'static) -> Book {
+        Book::new(Arc::new(Store::open(&dir.join("history.db"), &[7; 32]).unwrap()), false, dir.join("connections.json"), Box::new(vault))
+    }
+
+    /// Whether any file there holds this text.
+    fn readable(dir: &Path, text: &str) -> bool {
+        std::fs::read_dir(dir).unwrap().any(|f| std::fs::read(f.unwrap().path()).unwrap().windows(text.len()).any(|w| w == text.as_bytes()))
     }
 
     fn entry(id: Option<&str>, address: &str, password: Option<&str>) -> Entry {
@@ -196,11 +246,14 @@ mod tests {
     }
 
     #[test]
-    fn passwords_stay_out_of_the_file() {
-        let b = book("passwords", Fake::default());
+    fn nothing_readable_is_saved() {
+        let dir = dir("passwords");
+        let b = on_disk(&dir, Fake::default());
         let c = b.save(entry(None, "redis://ada:s3cret@cache.example:6379/2", Some(""))).unwrap();
         assert_eq!((c.name.as_str(), c.address.as_str(), c.has_password), ("cache.example:6379/2", "redis://ada@cache.example:6379/2", true));
-        assert!(!std::fs::read_to_string(&b.path).unwrap().contains("s3cret"));
+        for text in ["s3cret", "cache.example", "ada"] {
+            assert!(!readable(&dir, text), "{text}");
+        }
         let target = format!("saved:{}", c.id);
         assert_eq!(b.resolve(&target).unwrap(), ("redis://ada:s3cret@cache.example:6379/2".into(), true));
         // Editing keeps the password, replaces it, then removes it.
@@ -213,28 +266,70 @@ mod tests {
         assert_eq!(b.list().unwrap().len(), 1);
         b.delete(&c.id).unwrap();
         assert!(b.list().unwrap().is_empty() && b.resolve(&target).is_err());
-        std::fs::remove_file(&b.path).unwrap();
+        drop(b);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn a_password_gone_from_the_keychain_is_asked_for() {
         let vault = std::sync::Arc::new(Fake::default());
-        let b = book("gone", vault.clone());
+        let dir = dir("gone");
+        let b = on_disk(&dir, vault.clone());
         let c = b.save(entry(None, "redis://:pw@h:1/0", None)).unwrap();
         vault.secrets.lock().unwrap().clear();
         assert!(b.resolve(&format!("saved:{}", c.id)).unwrap_err().contains("Edit the connection"));
-        std::fs::remove_file(&b.path).unwrap();
+        drop(b);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn nothing_is_lost_when_something_breaks() {
-        let b = book("broken", Fake { broken: true, ..Fake::default() });
+        let dir = dir("broken");
+        let b = on_disk(&dir, Fake { broken: true, ..Fake::default() });
         assert!(b.save(entry(None, "redis://:pw@h:1/0", None)).unwrap_err().contains("nothing was saved"));
         assert!(b.list().unwrap().is_empty());
         b.save(entry(None, "redis://h:1/0", None)).expect("no password, no keychain needed");
-        std::fs::write(&b.path, "{half").unwrap();
+        drop(b);
+
+        let old = dir.join("connections.json");
+        std::fs::write(&old, "{half").unwrap();
+        let b = on_disk(&dir, Fake::default());
         assert!(b.save(entry(None, "redis://h:1/0", None)).unwrap_err().contains("damaged"));
-        assert_eq!(std::fs::read_to_string(&b.path).unwrap(), "{half");
-        std::fs::remove_file(&b.path).unwrap();
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "{half");
+        drop(b);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_plain_file_of_earlier_versions_is_encrypted() {
+        let dir = dir("old");
+        let old = dir.join("connections.json");
+        let plain = |id: &str, host: &str| format!(r#"[{{"id":"{id}","name":"Shop","address":"redis://ada@{host}:1/0","env":"Production","hasPassword":true}}]"#);
+        std::fs::write(&old, plain("1", "first.example")).unwrap();
+        std::fs::write(dir.join("connections.json.new"), plain("1", "half.example")).unwrap();
+        let vault = Arc::new(Fake::default());
+        vault.set(&secret("1"), "pw").unwrap();
+
+        // Without a keychain nothing can be encrypted for good, so the file stays.
+        let b = Book::new(Arc::new(Store::in_memory().unwrap()), true, old.clone(), Box::new(vault.clone()));
+        assert_eq!(b.list().unwrap().len(), 1);
+        b.delete("1").unwrap();
+        assert!(b.list().unwrap().is_empty() && old.exists());
+        vault.set(&secret("1"), "pw").unwrap();
+
+        let b = on_disk(&dir, vault.clone());
+        assert_eq!(b.resolve("saved:1").unwrap(), ("redis://ada:pw@first.example:1/0".into(), true));
+        assert!(!old.exists() && !readable(&dir, "first.example") && !readable(&dir, "half.example"));
+        drop(b);
+
+        // An earlier version ran again: what it added comes along, what it changed doesn't.
+        let more = plain("1", "changed.example").replace("}]", "},") + &plain("2", "second.example")[1..];
+        std::fs::write(&old, more).unwrap();
+        let b = on_disk(&dir, vault);
+        let addresses: Vec<_> = b.list().unwrap().into_iter().map(|c| c.address).collect();
+        assert_eq!(addresses, ["redis://ada@first.example:1/0", "redis://ada@second.example:1/0"]);
+        assert!(!old.exists());
+        drop(b);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

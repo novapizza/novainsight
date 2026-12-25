@@ -1,5 +1,5 @@
 //! Opens the history with its secret from the keychain. When that can't be
-//! done, history is kept in memory instead: never on disk unencrypted.
+//! done, everything in it is kept in memory instead: never on disk unencrypted.
 
 use std::path::Path;
 
@@ -24,7 +24,7 @@ pub fn open(dir: &Path, vault: &dyn Vault) -> (Store, Kept) {
         Ok((store, note)) => (store, Kept { in_memory: false, note }),
         Err(reason) => {
             let store = Store::in_memory().expect("SQLite works without a disk");
-            (store, Kept { in_memory: true, note: Some(format!("History and saved queries are only kept until you close the app. {reason}")) })
+            (store, Kept { in_memory: true, note: Some(format!("Connections, history and saved queries are only kept until you close the app. {reason}")) })
         }
     }
 }
@@ -36,9 +36,9 @@ fn on_disk(path: &Path, vault: &dyn Vault) -> Result<(Store, Option<String>), St
         // Its secret is gone from the keychain. Keep the file in case it comes back.
         Err(StoreError::Locked) => {
             let aside = (1..).map(|n| path.with_file_name(format!("history-locked-{n}.db"))).find(|p| !p.exists()).expect("a free name");
-            std::fs::rename(path, &aside).map_err(|e| format!("The old history can’t be decrypted or moved: {e}"))?;
+            std::fs::rename(path, &aside).map_err(|e| format!("The old file can’t be decrypted or moved: {e}"))?;
             let store = Store::open(path, &secret).map_err(|e| e.to_string())?;
-            Ok((store, Some(format!("The key to your earlier history isn’t in the keychain any more, so a new one was started, without your saved queries. The old file was kept as {}.", aside.display()))))
+            Ok((store, Some(format!("The key to what you saved earlier isn’t in the keychain any more, so your connections, history and saved queries start empty. The old file was kept as {}.", aside.display()))))
         }
         Err(e) => Err(e.to_string()),
     }

@@ -38,7 +38,7 @@ They listen on this machine only. `db:up` also makes a certificate authority and
 
 ## Saved connections
 
-They're in `connections.json` in the app's data folder, without passwords. Those are in the system's keychain (Credential Manager on Windows, Keychain on Mac, Secret Service on Linux). The interface can set a password but never read one back.
+They're encrypted in `history.db` in the app's data folder, like history. A `connections.json` from an earlier version is moved there and deleted at the first start. Passwords are in the system's keychain (Credential Manager on Windows, Keychain on Mac, Secret Service on Linux). The interface can set a password but never read one back.
 
 ## How editing works
 
@@ -46,7 +46,7 @@ They're in `connections.json` in the app's data folder, without passwords. Those
 - Every write saves the old value first, so it can be undone or restored.
 - History holds those saved values, plus every change seen while you watch a key (checked once a second, while the app is open). It keeps the newest 200 versions of each key.
 - History is a SQLite file, `history.db`, in the app's data folder. Values are encrypted (XChaCha20-Poly1305) and key and server names are stored as keyed hashes. Times, row counts and value sizes stay readable.
-- The encryption key is in the system's keychain, entry `history` of `NovaInsight`. If it's lost, the old file can't be read: the app keeps it as `history-locked-1.db` and starts a new one. Without a keychain, history is kept in memory only.
+- The encryption key is in the system's keychain, entry `history` of `NovaInsight`. If it's lost, the old file can't be read: the app keeps it as `history-locked-1.db` and starts a new one, without your connections and saved queries. Without a keychain, everything in it is kept in memory only.
 - "Clear history" removes one key's versions.
 - Production connections open read only. The engine enforces it, not just the interface. An address that isn't this computer counts as production unless you pick something else.
 - Keys over 4 MB can be edited, but not watched, deleted or restored here.

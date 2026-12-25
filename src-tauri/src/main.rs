@@ -26,8 +26,8 @@ fn main() {
             let (store, kept) = past::open(&dir, &vault::Keychain(SERVICE));
             let store = Arc::new(store);
             app.manage(queries::Queries(store.clone()));
+            app.manage(connections::Book::new(store.clone(), kept.in_memory, dir.join("connections.json"), Box::new(vault::Keychain(SERVICE))));
             app.manage(keys::Keys::new(store, kept));
-            app.manage(connections::Book::new(dir.join("connections.json"), Box::new(vault::Keychain(SERVICE))));
             app.manage(map::Running::default());
             app.manage(doctor::Jobs::default());
             app.manage(sql::Databases::default());

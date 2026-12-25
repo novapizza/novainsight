@@ -7,7 +7,8 @@
 //! or "Another client"), how many rows changed and how long the value is.
 //!
 //! Saved queries and unfinished SQL are in the same file, because SQL can hold
-//! values too. Of those, only their number and length can be read.
+//! values too, and so is the list of connections. Of those, only their number
+//! and length can be read.
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -57,7 +58,7 @@ pub fn new_secret() -> Secret {
 pub enum StoreError {
     #[error(transparent)]
     Sql(#[from] rusqlite::Error),
-    #[error("The history can’t be decrypted.")]
+    #[error("What NovaInsight saved on this computer can’t be decrypted.")]
     Locked,
     #[error("{0}")]
     Refused(&'static str),
@@ -225,6 +226,22 @@ impl Store {
     pub fn clear(&self, server: &str, key: &str) -> Result<()> {
         self.db.lock().unwrap().execute("delete from sealed where slot = ?", [self.seal.slot(server, key)])?;
         Ok(())
+    }
+}
+
+/// Single pieces of data under a name, encrypted.
+impl Store {
+    pub fn keep(&self, name: &str, data: &[u8]) -> Result<()> {
+        let place = format!("kept {name}");
+        let sealed = self.seal.close(place.as_bytes(), data)?;
+        self.db.lock().unwrap().execute("insert or replace into about values (?, ?)", params![place, sealed])?;
+        Ok(())
+    }
+
+    pub fn kept(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        let place = format!("kept {name}");
+        let found: Option<Vec<u8>> = self.db.lock().unwrap().query_row("select value from about where name = ?", [&place], |r| r.get(0)).optional()?;
+        found.map(|sealed| self.seal.open(place.as_bytes(), &sealed)).transpose()
     }
 }
 

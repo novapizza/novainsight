@@ -197,8 +197,24 @@ impl<W: Write> Sheet<W> {
 }
 
 fn csv(v: &str, safe: bool) -> String {
-    let mark = if safe && is_formula(v) { "'" } else { "" };
-    if v.is_empty() || v.contains(['"', ',', ';', '\t', '\r', '\n']) || v.starts_with(' ') || v.ends_with(' ') { format!("\"{mark}{}\"", v.replace('"', "\"\"")) } else { format!("{mark}{v}") }
+    let v = if safe { disarm(v) } else { v.into() };
+    if v.is_empty() || v.contains(['"', ',', ';', '\t', '\r', '\n']) || v.starts_with(' ') || v.ends_with(' ') { format!("\"{}\"", v.replace('"', "\"\"")) } else { v }
+}
+
+/// Puts an apostrophe before every part that would run. Where Excel separates
+/// with semicolons, a comma doesn't start a field, so the quote after it means
+/// nothing and the value is cut at its own semicolons, tabs and line ends.
+fn disarm(v: &str) -> String {
+    let mut out = String::with_capacity(v.len() + 1);
+    for (i, part) in v.split_inclusive([';', '\t', '\r', '\n']).enumerate() {
+        // Quotes there are field quotes to such a reader.
+        let text = part.trim_end_matches([';', '\t', '\r', '\n']);
+        if is_formula(if i == 0 { text } else { text.trim_start_matches(|c: char| c == '"' || c.is_whitespace()) }) {
+            out.push('\'');
+        }
+        out.push_str(part);
+    }
+    out
 }
 
 /// Whether a spreadsheet would run this text. `src/sql.ts` has the same rule for copying.
@@ -250,6 +266,15 @@ mod tests {
         let rows: &[&[Option<&str>]] = &[&[Some("-1"), Some("Đà Lạt, VN")], &[None, None], &[Some("2"), Some("")], &[Some("3"), Some("x\r\n\"y\"")], &[Some("4"), Some("=1+1")]];
         assert_eq!(write(Format::Csv { safe: true }, &columns, rows), "\u{feff}id,\"a \"\"b\"\"\"\r\n-1,\"Đà Lạt, VN\"\r\n,\r\n2,\"\"\r\n3,\"x\r\n\"\"y\"\"\"\r\n4,'=1+1\r\n");
         assert!(write(Format::Csv { safe: false }, &columns, rows).ends_with("4,=1+1\r\n"));
+        for (v, safe) in [
+            ("x;=1+1;y", "\"x;'=1+1;y\""),
+            ("x; \"=1+1\"", "\"x;' \"\"=1+1\"\"\""),
+            ("x\r\n@SUM(1)", "\"x\r\n'@SUM(1)\""),
+            ("=1;=2", "\"'=1;'=2\""),
+            ("a; b;-5;c=d, =e", "\"a; b;-5;c=d, =e\""),
+        ] {
+            assert_eq!(csv(v, true), safe);
+        }
         for v in ["=1", "@SUM(1)", "+cmd|x", "-x", "\t=1"] {
             assert!(is_formula(v), "{v}");
         }
