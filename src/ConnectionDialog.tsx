@@ -12,12 +12,14 @@ const RULES: Record<Environment, string> = {
 interface Props {
   /** The connection to edit, none for a new one. */
   old?: Saved;
+  /** How many saved queries go with it. */
+  queries: number;
   onSaved: (saved: Saved) => void;
   onDeleted: () => void;
   onCancel: () => void;
 }
 
-export function ConnectionDialog({ old, onSaved, onDeleted, onCancel }: Props) {
+export function ConnectionDialog({ old, queries, onSaved, onDeleted, onCancel }: Props) {
   const [address, setAddress] = useState(old?.address ?? "");
   const [name, setName] = useState(old?.name ?? "");
   /** null until the user touches the field. */
@@ -54,7 +56,7 @@ export function ConnectionDialog({ old, onSaved, onDeleted, onCancel }: Props) {
   if (deleting && old)
     return (
       <Confirm key="delete" title="Delete this connection?" action="Delete connection" disabled={busy} onCancel={() => (setDeleting(false), setError(""))} onConfirm={() => run(api.remove(old.id).then(onDeleted))}>
-        <p className="font-normal"><span className="font-medium text-fg">{old.name}</span> and its password are removed from this computer. {engineOf(old.address) === "redis" ? "The data in Redis stays, and so does the history of its keys." : "The database stays as it is."}</p>
+        <p className="font-normal"><span className="font-medium text-fg">{old.name}</span> and its password are removed from this computer. {engineOf(old.address) === "redis" ? "The data in Redis stays, and so does the history of its keys." : `The database stays as it is.${queries ? ` ${queries === 1 ? "The query you saved for it is" : `The ${queries} queries you saved for it are`} deleted too.` : ""}`}</p>
         {problem}
       </Confirm>
     );

@@ -13,6 +13,7 @@ import { KeyMap, type Path, type Size } from "./KeyMap";
 import { Keys } from "./Keys";
 import { Logo } from "./Logo";
 import { BUTTON, Confirm, ICON_BUTTON, type Message, ROW, Segments, Toast } from "./parts";
+import { drafts, queriesApi, type SavedQuery } from "./queries";
 import { Query, type Wish } from "./Query";
 import { type Settings, settingsApi } from "./settings";
 import { SettingsDialog } from "./SettingsDialog";
@@ -112,6 +113,7 @@ export function App() {
   const [leaving, setLeaving] = useState<{ to: Connection; then?: () => void } | null>(null);
   const [jumping, setJumping] = useState(false);
   const [wish, setWish] = useState<Wish | null>(null);
+  const [queries, setQueries] = useState<SavedQuery[]>([]);
   const [settings, setSettings] = useState<Settings | null>(null);
   const redis = current?.engine === "redis" ? current : null;
   const sql = current && current.engine !== "redis" ? current : null;
@@ -128,6 +130,19 @@ export function App() {
       setInMemory(h.inMemory);
       if (h.note) setMessage({ kind: "error", text: "History needs your attention", reason: h.note, stays: true });
     }, () => {});
+  }, []);
+
+  const readQueries = useCallback(() => void queriesApi.list().then(setQueries, (e) => setMessage({ kind: "error", text: "Couldn’t read your saved queries", reason: String(e), stays: true })), []);
+  useEffect(readQueries, [readQueries]);
+  useEffect(() => {
+    drafts.onError = (reason) => setMessage({ kind: "error", text: "Couldn’t keep what you’re writing", reason });
+    const flush = () => drafts.flush();
+    window.addEventListener("pagehide", flush);
+    window.addEventListener("blur", flush);
+    return () => {
+      window.removeEventListener("pagehide", flush);
+      window.removeEventListener("blur", flush);
+    };
   }, []);
 
   useEffect(() => {
@@ -198,7 +213,7 @@ export function App() {
     if (!("connection" in t)) return t.to === "add" ? setEditing("new") : t.to === "settings" ? void openSettings() : setLight(!light);
     const then = () => {
       if (t.to === "table") setWish({ n: Date.now(), url: t.connection.url, table: t.table });
-      else if (t.to === "query") setWish({ n: Date.now(), url: t.connection.url, sql: t.sql });
+      else if (t.to === "query") setWish({ n: Date.now(), url: t.connection.url, ...(t.saved ? { saved: t.saved } : { sql: t.sql }) });
       else if (t.to === "key") browse(t.key, t.key);
       else if (t.to !== "connection") setScreen(t.to);
     };
@@ -219,6 +234,8 @@ export function App() {
     setSaved((l) => l.filter((o) => o.saved?.id !== id));
     setEditing(null);
     if (current?.saved?.id === id) setCurrent(null);
+    drafts.forget(`saved:${id}`);
+    readQueries();
     setMessage({ kind: "done", text: "Connection deleted" });
   };
   const zoomTo = useCallback((p: Path) => {
@@ -274,7 +291,7 @@ export function App() {
             </button>
           ))}
         </nav>
-        {sql && <Query key={`${sql.url} ${run}`} connection={sql} wish={wish?.url === sql.url ? wish : null} sidebar={sidebar} onTransaction={setInTransaction} say={setMessage} />}
+        {sql && <Query key={`${sql.url} ${run}`} connection={sql} wish={wish?.url === sql.url ? wish : null} sidebar={sidebar} onTransaction={setInTransaction} queries={queries} onQueries={readQueries} inMemory={inMemory} say={setMessage} />}
         {server && current && examined === server.id && <Doctor key={server.id} server={server} env={current.env} readOnly={readOnly} onReadOnly={lock} hidden={screen !== "doctor"} onBrowse={browse} say={setMessage} />}
         {!sql && (screen === "keys" || (screen === "doctor" && !server)) && (
           <main className="flex min-w-0 flex-1">
@@ -348,8 +365,8 @@ export function App() {
         {!sql && screen === "map" && shot && node && <Inspector node={node} path={picked} total={shot.root.bytes} onOpen={setSelected} onBrowse={() => browse(prefixPattern(picked), null)} onKey={(k) => browse(prefixPattern(picked), k)} />}
       </div>
       <footer className="h-[15px] shrink-0 border-t border-line bg-elevated text-center text-[8px] leading-[14px] text-fg-faint">Go on, look inside</footer>
-      {editing && <ConnectionDialog old={editing === "new" ? undefined : editing} onSaved={onSaved} onDeleted={() => editing !== "new" && onDeleted(editing.id)} onCancel={() => setEditing(null)} />}
-      {jumping && <Jump connections={servers} current={current} server={redis && server} onGo={go} onClose={() => setJumping(false)} />}
+      {editing && <ConnectionDialog old={editing === "new" ? undefined : editing} queries={editing === "new" ? 0 : queries.filter((q) => q.connection === `saved:${editing.id}`).length} onSaved={onSaved} onDeleted={() => editing !== "new" && onDeleted(editing.id)} onCancel={() => setEditing(null)} />}
+      {jumping && <Jump connections={servers} queries={queries} current={current} server={redis && server} onGo={go} onClose={() => setJumping(false)} />}
       {settings && <SettingsDialog now={settings} onSaved={() => (setSettings(null), setMessage({ kind: "done", text: "Settings saved" }))} onCancel={() => setSettings(null)} />}
       {leaving && (
         <Confirm title="Leave the open transaction?" action="Roll back and leave" onCancel={() => setLeaving(null)} onConfirm={() => (setLeaving(null), open(leaving.to, true, leaving.then))}>

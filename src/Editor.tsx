@@ -61,9 +61,11 @@ const now = (engine: Engine) => ViewPlugin.fromClass(
 
 export interface EditorHandle {
   /** What to run: the selection, or the statement at the cursor. */
-  chosen(): { sql: string; from: number } | null;
+  chosen(): { sql: string; from: number; saved?: number } | null;
   /** Puts a statement after the others, or in place of `old` when nothing else is there. */
-  put(sql: string, old: string): { sql: string; from: number };
+  put(sql: string, old: string, saved?: number): { sql: string; from: number };
+  /** Remembers which saved query the statement at `from` is. */
+  mark(from: number, saved: number): void;
   /** Marks where a statement went wrong and puts the cursor there. */
   fail(at: number, message: string): void;
   focus(): void;
@@ -89,16 +91,20 @@ export function Editor({ ref, engine, text, schema, onChange, onRun, onStop }: P
   const box = useRef<HTMLDivElement>(null);
   const view = useRef<EditorView>(null);
   const names = useRef(new Compartment());
+  /** Where the saved queries that were opened start, by id. They move with the text. */
+  const marks = useRef(new Map<number, number>());
   // The editor is made once and calls whatever these are by then.
-  const latest = useRef({ text, onChange, onRun, onStop });
-  useEffect(() => void (latest.current = { text, onChange, onRun, onStop }));
+  const latest = useRef({ onChange, onRun, onStop });
+  useEffect(() => void (latest.current = { onChange, onRun, onStop }));
+  /** What's in it now, for when React mounts it a second time. */
+  const doc = useRef(text);
 
   useEffect(() => {
     const v = new EditorView({
       parent: box.current!,
       state: EditorState.create({
-        doc: latest.current.text,
-        selection: { anchor: latest.current.text.length },
+        doc: doc.current,
+        selection: { anchor: doc.current.length },
         extensions: [
           keymap.of([{ key: "Mod-Enter", run: () => (latest.current.onRun(), true) }]),
           keymap.of([...closeBracketsKeymap, ...completionKeymap, ...historyKeymap, { key: "Escape", run: () => (latest.current.onStop(), false) }, ...defaultKeymap]),
@@ -113,7 +119,12 @@ export function Editor({ ref, engine, text, schema, onChange, onRun, onStop }: P
           syntaxHighlighting(colours),
           theme,
           now(engine),
-          EditorView.updateListener.of((u) => u.docChanged && latest.current.onChange(u.state.doc.toString())),
+          EditorView.updateListener.of((u) => {
+            if (!u.docChanged) return;
+            for (const [id, at] of marks.current) marks.current.set(id, u.changes.mapPos(at));
+            doc.current = u.state.doc.toString();
+            latest.current.onChange(doc.current);
+          }),
         ],
       }),
     });
@@ -134,18 +145,25 @@ export function Editor({ ref, engine, text, schema, onChange, onRun, onStop }: P
         const inside = statements(text.slice(s.from, s.to), engine);
         return inside.length ? { from: s.from + inside[0].from, to: s.from + inside.at(-1)!.to } : undefined;
       })();
-      return range ? { sql: text.slice(range.from, range.to), from: range.from } : null;
+      if (!range) return null;
+      const saved = [...marks.current].find(([, at]) => at >= range.from && at < range.to)?.[0];
+      return { sql: text.slice(range.from, range.to), from: range.from, saved };
     },
-    put(add, old) {
+    put(add, old, saved) {
       const v = view.current!;
       const text = v.state.doc.toString();
       const alone = !text.trim() || text === old;
       const before = alone ? "" : `${text.trimEnd().replace(/;?$/, ";")}\n\n`;
       // A comment on the last line would swallow the semicolon.
       const safe = alone || statements(`${before}${add}`, engine).length > statements(text, engine).length ? before : `${text.trimEnd()}\n${engine === "sqlserver" ? "GO" : ";"}\n\n`;
-      v.dispatch({ changes: { from: 0, to: v.state.doc.length, insert: safe + add }, selection: { anchor: safe.length + add.length }, scrollIntoView: true });
+      // Only what's new is inserted, so what's there keeps its place.
+      const kept = alone ? 0 : text.trimEnd().length;
+      if (alone) marks.current.clear();
+      v.dispatch({ changes: { from: kept, to: v.state.doc.length, insert: safe.slice(kept) + add }, selection: { anchor: safe.length + add.length }, scrollIntoView: true });
+      if (saved !== undefined) marks.current.set(saved, safe.length);
       return { sql: add, from: safe.length };
     },
+    mark: (from, saved) => void marks.current.set(saved, from),
     fail(at, message) {
       const v = view.current!;
       const from = Math.min(at, v.state.doc.length);

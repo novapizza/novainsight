@@ -1,8 +1,9 @@
 import { expect, test } from "vitest";
 import type { Connection } from "./api";
 import { safetyText } from "./connections";
-import { commandItems, keyItems, preview, queryItems, remember, search, tableItems } from "./search";
+import { commandItems, keyItems, preview, queryItems, remember, savedItems, search, tableItems } from "./search";
 import { mockSchema } from "./mockSql";
+import { sameName } from "./queries";
 import { rawLine, rawWidths, tabbed } from "./sql";
 import type { Column } from "./sqlApi";
 
@@ -62,4 +63,15 @@ test("warns about addresses others could read along with", () => {
   expect(safetyText("redis", { local: true, way: "open" }).weak).toBe(false);
   expect(safetyText("postgres", { local: false, way: "unchecked" }).weak).toBe(true);
   expect(safetyText("sqlserver", { local: false, way: "checked" }).weak).toBe(false);
+});
+
+test("finds saved queries by name, and lists them once", () => {
+  const q = { id: 7, connection: "a", name: "Orders by city", sql: "select 149" };
+  const other = { ...q, id: 8, connection: "gone" };
+  const [item, ...rest] = savedItems([pg], [q, other]);
+  expect([item.name, item.detail, item.kind, rest.length]).toEqual(["Orders by city", "Saved by you, shop-orders", "Query", 0]);
+  expect(search([...all, item], "city orders", "a")[0]).toBe(item);
+  const ran = (saved = [q]) => queryItems([pg], saved).filter((i) => i.name === "select 149").length;
+  expect([ran([]), ran(), ran([other])]).toEqual([1, 0, 1]);
+  expect([sameName([q], "a", " orders BY city ")?.id, sameName([q], "b", "Orders by city")]).toEqual([7, undefined]);
 });

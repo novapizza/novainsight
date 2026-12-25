@@ -1,10 +1,11 @@
 import { Search } from "lucide-react";
-import { type KeyboardEvent, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import { type KeyboardEvent, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { type Connection, keysApi, type KeyView, type Server } from "./api";
 import { kindLabel } from "./colours";
 import { span } from "./edits";
 import { bytes, count } from "./format";
-import { commandItems, type Item, keyItems, type Kind, known, preview, queryItems, search, tableItems, type Target } from "./search";
+import { commandItems, type Item, keyItems, type Kind, known, preview, queryItems, savedItems, search, tableItems, type Target } from "./search";
+import type { SavedQuery } from "./queries";
 import { ACCENT_BUTTON, ROW, Segments } from "./parts";
 import { sqlApi } from "./sqlApi";
 
@@ -12,8 +13,12 @@ const SHOWN = 100;
 const KEY = "rounded-md border border-line px-1.5 py-0.5 text-[10px]";
 const ACTIONS: Record<Kind, string> = { Table: "Open table", Key: "Open key", Query: "Open query", Command: "Run command" };
 
+/** Keys and SQL, but not the names of saved queries. */
+const isCode = (i: Item) => i.kind === "Key" || (i.target.to === "query" && !i.target.saved);
+
 interface Props {
   connections: Connection[];
+  queries: SavedQuery[];
   current: Connection | null;
   /** The open connection to `current`, when it's Redis. */
   server: Server | null;
@@ -22,7 +27,7 @@ interface Props {
 }
 
 /** Finds tables, keys, queries and commands of every connection. */
-export function Jump({ connections, current, server, onGo, onClose }: Props) {
+export function Jump({ connections, queries, current, server, onGo, onClose }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [text, setText] = useState("");
   const slow = useDeferredValue(text);
@@ -35,7 +40,7 @@ export function Jump({ connections, current, server, onGo, onClose }: Props) {
   const started = text.trim() !== "";
   const alive = useRef(true);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     alive.current = true;
     dialog.current!.showModal();
     const d = dialog.current!;
@@ -89,7 +94,7 @@ export function Jump({ connections, current, server, onGo, onClose }: Props) {
     return () => clearTimeout(t);
   }, [wanted, connections]);
 
-  const fixed = useMemo(() => [...connections.flatMap((c) => (known.has(c.url) ? tableItems(c, known.get(c.url)!) : [])), ...queryItems(connections), ...commandItems(connections)], [connections, busy]);
+  const fixed = useMemo(() => [...connections.flatMap((c) => (known.has(c.url) ? tableItems(c, known.get(c.url)!) : [])), ...savedItems(connections, queries), ...queryItems(connections, queries), ...commandItems(connections)], [connections, queries, busy]);
   const found = useMemo(() => {
     const all = search([...fixed, ...Object.values(keys).flatMap((k) => k.items)], slow, current?.url);
     return kind === "All" ? all : all.filter((i) => i.kind === kind);
@@ -169,19 +174,20 @@ export function Jump({ connections, current, server, onGo, onClose }: Props) {
           {found.slice(0, SHOWN).map((i, n) => (
             <button key={i.id} id={`jump-${n}`} role="option" aria-selected={n === index} tabIndex={-1} onClick={() => setAt(n)} onDoubleClick={() => onGo(i.target)} className={`${ROW} h-10 ${n === index ? "bg-accent text-on-accent" : "hover:bg-toolbar-hover"}`}>
               <span className="min-w-0 flex-1">
-                <span className={`block truncate text-xs ${n === index ? "" : "text-fg"} ${i.kind === "Key" || i.kind === "Query" ? "font-mono" : ""}`}>{i.name}</span>
+                <span className={`block truncate text-xs ${n === index ? "" : "text-fg"} ${isCode(i) ? "font-mono" : ""}`}>{i.name}</span>
                 <span className="block truncate text-[10px]">{i.detail}</span>
               </span>
               <span className="text-[10px]">{i.kind}</span>
             </button>
           ))}
           {found.length > SHOWN && <p className="px-2.5 py-2 text-[11px]">Type more to see the other {count(found.length - SHOWN)}{plus}.</p>}
-          {!found.length && !names.length && <p className="m-auto text-center leading-[18px]">{kind === "Query" && !started ? <>Queries you run show up here<br />until you close the app.</> : <>Nothing matches.<br />Try part of a name, such as “ord”.</>}</p>}
+          {!found.length && !names.length && <p className="m-auto text-center leading-[18px]">{kind === "Query" && !started ? <>Queries you save show up here, and those<br />you run, until you close the app.</> : <>Nothing matches.<br />Try part of a name, such as “ord”.</>}</p>}
           {Object.entries(failed).map(([name, why]) => <p key={name} className="px-2.5 py-1.5 text-[11px] break-words select-text"><span className="text-warning-text">Couldn’t look in {name}.</span> {why}</p>)}
         </div>
         {picked && (
           <div className="flex min-w-0 flex-1 flex-col gap-3 border-l border-line bg-toolbar p-4">
-            <h2 className={`line-clamp-6 shrink-0 text-sm font-semibold break-words text-fg ${picked.kind === "Key" || picked.kind === "Query" ? "font-mono" : ""}`}>{picked.target.to === "query" ? picked.target.sql : picked.name}</h2>
+            <h2 className={`line-clamp-6 shrink-0 text-sm font-semibold break-words text-fg ${isCode(picked) ? "font-mono" : ""}`}>{picked.target.to === "query" && !picked.target.saved ? picked.target.sql : picked.name}</h2>
+            {picked.target.to === "query" && picked.target.saved && <pre className="min-h-0 overflow-auto rounded-lg border border-line bg-content p-3 font-mono text-[11px] leading-[18px] whitespace-pre-wrap text-fg">{picked.target.sql}</pre>}
             {more.about && <p className="leading-[18px] font-normal">{more.about}</p>}
             {more.facts.length > 0 && (
               <dl className="min-h-0 overflow-auto rounded-lg border border-line bg-content">

@@ -3,6 +3,7 @@ pub mod address;
 pub mod doctor;
 pub mod history;
 pub mod postgres;
+pub mod queries;
 pub mod redis_keys;
 pub mod sql;
 pub mod sqlserver;

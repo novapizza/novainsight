@@ -62,7 +62,7 @@ They're in `connections.json` in the app's data folder, without passwords. Those
 
 - Ctrl or ⌘ K searches the tables, keys, queries and commands of every connection. Words can come in any order, and also match the connection or schema.
 - When you start typing, it connects read only to each connection to read its tables. They're kept until the app closes. Keys are searched on each Redis from two characters on, for about a second and a half, so on a big database the count ends in "+".
-- Queries are the last 100 that worked, until the app closes. Picking one puts it in the editor without running it.
+- Queries are those you saved, and the last 100 that worked, until the app closes. Picking one puts it in the editor without running it.
 
 ## Limits
 
@@ -83,7 +83,9 @@ They're in `connections.json` in the app's data folder, without passwords. Those
 - Both guard against mistakes. They don't replace a database user with fewer rights.
 - SQL Server: `GO` on its own line ends a batch. A batch with variables or blocks runs as a whole. Of several results, the last one is shown.
 - PostgreSQL's `COPY` and parameters like `$1` aren't supported.
-- What you write is kept per connection until the app closes, not on disk.
+- Ctrl or ⌘ S saves the selection, or the statement at the cursor, under a name. Saved queries belong to a connection, are listed above its tables, and are deleted with it. Up to 1,000 of 64 KB each. Saving under a name that's taken replaces that query.
+- What you write is kept per connection, up to 1 MB, and is back the next time you open it. It's written to disk within half a second.
+- Both are encrypted in `history.db`, like history. Without a keychain they're only kept until the app closes.
 
 ## Addresses
 

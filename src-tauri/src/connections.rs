@@ -8,6 +8,7 @@ use nova_engine::address::{Safety, join, safety, same_server, split};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
+use crate::queries::Queries;
 use crate::vault::Vault;
 
 type Result<T> = std::result::Result<T, String>;
@@ -173,8 +174,10 @@ pub async fn save_connection(entry: Entry, book: State<'_, Book>) -> Result<Save
 }
 
 #[tauri::command]
-pub async fn delete_connection(id: String, book: State<'_, Book>) -> Result<()> {
-    book.delete(&id)
+pub async fn delete_connection(id: String, book: State<'_, Book>, queries: State<'_, Queries>) -> Result<()> {
+    book.delete(&id)?;
+    // Deleting again tries this again.
+    queries.0.forget(&format!("saved:{id}")).map_err(|e| format!("The connection is deleted, but its saved queries aren’t: {e}"))
 }
 
 #[cfg(test)]

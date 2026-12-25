@@ -1,4 +1,4 @@
-import { Copy, Play, RefreshCw, Square, Table2 } from "lucide-react";
+import { Bookmark, Copy, Pencil, Play, RefreshCw, Square, Table2 } from "lucide-react";
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { Connection, Server } from "./api";
@@ -7,13 +7,14 @@ import { count } from "./format";
 import { Grid, type Sort } from "./Grid";
 import { known, remember } from "./search";
 import { ACCENT_BUTTON, BUTTON, Confirm, FIELD, ICON_BUTTON, type Message, ReadOnly, ROW, Segments } from "./parts";
+import { drafts, queriesApi, type SavedQuery } from "./queries";
 import { Raw } from "./Raw";
+import { SaveQuery } from "./SaveQuery";
 import { arrange, firstRows, nameColumn, offsetOf, outcomeText, startAt, type Step, tabbed, ways } from "./sql";
 import { type Column, type Row, type Schema, sqlApi, type SqlError, type Table, type Transaction } from "./sqlApi";
 import { Trail } from "./Trail";
 
-/** What's written for each connection, until the app closes. */
-const drafts = new Map<string, string>();
+const saveKey = runKey.startsWith("⌘") ? "⌘ S" : "Ctrl S";
 
 /** The sidebar lists this many tables per schema. Search finds the others. */
 const LISTED = 500;
@@ -29,6 +30,7 @@ export interface Wish {
   url: string;
   table?: number;
   sql?: string;
+  saved?: SavedQuery;
 }
 
 /** How long it's been running. */
@@ -47,12 +49,16 @@ interface Props {
   /** Where in the sidebar the tables go. */
   sidebar: HTMLElement | null;
   onTransaction: (open: boolean) => void;
+  /** The saved queries of all connections. */
+  queries: SavedQuery[];
+  onQueries: () => void;
+  inMemory: boolean;
   say: (m: Message) => void;
 }
 
 const asError = (e: unknown): SqlError => (typeof e === "object" && e && "message" in e ? { help: null, position: null, transaction: "none", kind: "failed", ...(e as { message: string }) } : { kind: "failed", message: String(e), help: null, position: null, transaction: "none" });
 
-export function Query({ connection, wish, sidebar, onTransaction, say }: Props) {
+export function Query({ connection, wish, sidebar, onTransaction, queries, onQueries, inMemory, say }: Props) {
   const production = connection.env === "Production";
   const [db, setDb] = useState<Server | null>(null);
   const [schema, setSchema] = useState<Schema | null>(null);
@@ -71,6 +77,9 @@ export function Query({ connection, wish, sidebar, onTransaction, say }: Props) 
   const [view, setView] = useState<"grid" | "raw">(() => (localStorage.getItem("results") === "raw" ? "raw" : "grid"));
   const [stopping, setStopping] = useState(false);
   const [trail, setTrail] = useState<{ steps: Step[]; row: number } | null>(null);
+  /** What was in the editor last time. null until it's read. */
+  const [draft, setDraft] = useState<string | null>(null);
+  const [saving, setSaving] = useState<{ sql: string; from: number; query?: SavedQuery; editing?: boolean } | null>(null);
   const [names, setNames] = useState<Record<string, string | null>>({});
   const editor = useRef<EditorHandle>(null);
   /** Counts runs, so what an older one still sends is ignored. */
@@ -94,6 +103,51 @@ export function Query({ connection, wish, sidebar, onTransaction, say }: Props) 
       opened.then((s) => sqlApi.close(s.id), () => {});
     };
   }, [connection, production, load]);
+
+  useEffect(() => {
+    let live = true;
+    drafts.get(connection.url).then((t) => live && setDraft(t), (e) => {
+      if (!live) return;
+      setDraft("");
+      say({ kind: "error", text: "Couldn’t read what you wrote last time", reason: String(e) });
+    });
+    return () => {
+      live = false;
+      drafts.flush();
+    };
+  }, [connection.url, say]);
+
+  const mine = useMemo(() => queries.filter((q) => q.connection === connection.url), [queries, connection.url]);
+  const save = () => {
+    const now = editor.current?.chosen();
+    if (!now) return say({ kind: "error", text: "Nothing to save yet", reason: "Write a query first." });
+    setSaving({ sql: now.sql, from: now.from, query: mine.find((q) => q.id === now.saved) ?? mine.find((q) => q.sql === now.sql) });
+  };
+  const openSaved = (q: SavedQuery) => {
+    editor.current?.put(q.sql, written.current, q.id);
+    written.current = q.sql;
+    editor.current?.focus();
+  };
+  const remove = (q: SavedQuery) => {
+    const failed = (e: unknown) => say({ kind: "error", text: "Couldn’t change your saved queries", reason: String(e) });
+    setSaving(null);
+    queriesApi.remove(q.id).then(() => {
+      onQueries();
+      say({ kind: "done", text: `${q.name} deleted`, undo: () => void queriesApi.save({ ...q, id: null }).then(onQueries, failed) });
+    }, failed);
+  };
+  const latestSave = useRef(save);
+  useEffect(() => void (latestSave.current = save));
+  useEffect(() => {
+    const on = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey || e.key.toLowerCase() !== "s") return;
+      // The web view would save the page.
+      e.preventDefault();
+      if (!document.querySelector("dialog[open]")) latestSave.current();
+    };
+    window.addEventListener("keydown", on);
+    return () => window.removeEventListener("keydown", on);
+  }, []);
 
   useEffect(() => {
     onTransaction(transaction !== "none");
@@ -162,13 +216,15 @@ export function Query({ connection, wish, sidebar, onTransaction, say }: Props) 
   };
   const granted = useRef(0);
   useEffect(() => {
-    if (!wish || !db || !schema || running || granted.current === wish.n) return;
+    // SQL can be put in the editor without a connection, a table can't.
+    if (!wish || draft === null || granted.current === wish.n || (wish.table !== undefined && (!db || !schema || running))) return;
     granted.current = wish.n;
+    if (wish.saved) return openSaved(wish.saved);
     if (wish.sql !== undefined) return void editor.current?.put(wish.sql, written.current);
-    const t = schema.tables.find((x) => x.id === wish.table);
+    const t = schema?.tables.find((x) => x.id === wish.table);
     if (t) openTable(t);
     else say({ kind: "error", text: "This table is gone", reason: "Refresh the tables to see what’s there now." });
-  }, [wish, db, schema, running]);
+  }, [wish, db, schema, running, draft]);
   const copy = useCallback((text: string, done: string) => navigator.clipboard.writeText(text).then(() => say({ kind: "done", text: done }), (e) => say({ kind: "error", text: "Couldn’t copy", reason: String(e) })), [say]);
 
   const order = useMemo(() => (result ? arrange(result.rows, result.columns, slowFilter, sort) : []), [result, slowFilter, sort]);
@@ -206,26 +262,44 @@ export function Query({ connection, wish, sidebar, onTransaction, say }: Props) 
   const groups = [...new Set(schema?.tables.map((t) => t.schema))];
   return (
     <main className="flex min-w-0 flex-1 flex-col bg-content">
-      {sidebar && schema && createPortal(
+      {sidebar && createPortal(
         <>
-          {groups.map((g, i) => (
-            <div key={g} className="flex flex-col gap-0.5">
-              <div className="flex items-center justify-between px-2.5 pt-3.5 pb-1">
-                <h2 className="truncate font-semibold text-fg">Tables in {g}</h2>
-                {i === 0 && <button aria-label="Refresh tables" className="hover:text-fg" onClick={() => db && void load(db.id)}><RefreshCw size={14} /></button>}
-              </div>
-              {schema.tables.filter((t) => t.schema === g).slice(0, LISTED).map((t) => (
-                <button key={t.id} onClick={() => openTable(t)} className={`${ROW} h-7 hover:bg-toolbar-hover`}>
-                  <Table2 size={14} className="shrink-0" />
-                  <span className="min-w-0 flex-1 truncate">{t.name}</span>
-                  <span className="text-[10px] tabular-nums">{t.kind === "view" ? "view" : t.rows === null ? "" : count(t.rows)}</span>
-                </button>
+          {mine.length > 0 && (
+            <div className="flex flex-col gap-0.5">
+              <h2 className="px-2.5 pt-3.5 pb-1 font-semibold text-fg">Saved queries</h2>
+              {mine.map((q) => (
+                <div key={q.id} className="group relative">
+                  <button onClick={() => openSaved(q)} className={`${ROW} h-7 pr-8! hover:bg-toolbar-hover`}>
+                    <Bookmark size={14} className="shrink-0" />
+                    <span className="min-w-0 flex-1 truncate">{q.name}</span>
+                  </button>
+                  <button aria-label={`Edit ${q.name}`} onClick={() => setSaving({ sql: q.sql, from: 0, query: q, editing: true })} className="absolute top-0.5 right-1.5 flex size-6 items-center justify-center rounded-md opacity-0 group-hover:opacity-100 hover:text-fg focus-visible:opacity-100"><Pencil size={14} /></button>
+                </div>
               ))}
-              {schema.tables.filter((t) => t.schema === g).length > LISTED && <p className="px-2.5 py-1 text-[11px]">And {count(schema.tables.filter((t) => t.schema === g).length - LISTED)} more. Jump to one by name.</p>}
             </div>
-          ))}
-          {schema.more && <p className="px-2.5 pt-3.5 text-[11px] text-warning-text">This database is very big. Some tables or columns aren’t listed.</p>}
-          {!schema.tables.length && <p className="px-2.5 pt-3.5">This database has no tables you can see.</p>}
+          )}
+          {schema && (
+            <>
+              {groups.map((g, i) => (
+                <div key={g} className="flex flex-col gap-0.5">
+                  <div className="flex items-center justify-between px-2.5 pt-3.5 pb-1">
+                    <h2 className="truncate font-semibold text-fg">Tables in {g}</h2>
+                    {i === 0 && <button aria-label="Refresh tables" className="hover:text-fg" onClick={() => db && void load(db.id)}><RefreshCw size={14} /></button>}
+                  </div>
+                  {schema.tables.filter((t) => t.schema === g).slice(0, LISTED).map((t) => (
+                    <button key={t.id} onClick={() => openTable(t)} className={`${ROW} h-7 hover:bg-toolbar-hover`}>
+                      <Table2 size={14} className="shrink-0" />
+                      <span className="min-w-0 flex-1 truncate">{t.name}</span>
+                      <span className="text-[10px] tabular-nums">{t.kind === "view" ? "view" : t.rows === null ? "" : count(t.rows)}</span>
+                    </button>
+                  ))}
+                  {schema.tables.filter((t) => t.schema === g).length > LISTED && <p className="px-2.5 py-1 text-[11px]">And {count(schema.tables.filter((t) => t.schema === g).length - LISTED)} more. Jump to one by name.</p>}
+                </div>
+              ))}
+              {schema.more && <p className="px-2.5 pt-3.5 text-[11px] text-warning-text">This database is very big. Some tables or columns aren’t listed.</p>}
+              {!schema.tables.length && <p className="px-2.5 pt-3.5">This database has no tables you can see.</p>}
+            </>
+          )}
         </>,
         sidebar,
       )}
@@ -244,36 +318,51 @@ export function Query({ connection, wish, sidebar, onTransaction, say }: Props) 
           {result && result.rows.length > 0 && <input aria-label="Filter rows" value={filter} onChange={(e) => setFilter(e.target.value)} placeholder="Filter these rows" spellCheck={false} className={`${FIELD} h-8 w-[220px]`} />}
           {result && result.columns.length > 0 && <Segments label="Show results as" hideLabel value={view} onPick={(v) => (setView(v), localStorage.setItem("results", v))} options={[["grid", "Grid"], ["raw", "Raw"]]} />}
           {result && order.length > 0 && <button className={ICON_BUTTON} aria-label="Copy rows" disabled={running} onClick={() => void copy(tabbed(result.columns, result.rows, order), `${order.length.toLocaleString("en-US")} ${order.length === 1 ? "row" : "rows"} copied`)}><Copy size={16} /></button>}
+          <button className={BUTTON} onClick={save}><Bookmark size={16} /> Save query <kbd className="rounded-md border border-line px-1.5 py-0.5 font-sans text-[10px]">{saveKey}</kbd></button>
           {production && db && <ReadOnly on={readOnly} onChange={lock} what="You’ll confirm each statement that writes." />}
         </div>
       </div>
+      {draft === null ? <div className="h-[105px] shrink-0 border-b border-line" /> : <Editor ref={editor} engine={connection.engine} text={draft} schema={schema} onChange={(t) => drafts.set(connection.url, t)} onRun={() => start(editor.current?.chosen() ?? null)} onStop={stop} />}
+      {error && (
+        <div role="alert" className="shrink-0 border-b border-line bg-danger-subtle px-4 py-2.5 text-fg select-text">
+          <p>{error.message}</p>
+          {error.help && <p className="text-fg-secondary">{error.help}</p>}
+        </div>
+      )}
+      {notices.length > 0 && <ul className="max-h-24 shrink-0 overflow-auto border-b border-line px-4 py-2 select-text">{notices.map((n, i) => <li key={i}>{n}</li>)}</ul>}
       {failed ? (
         <div className="flex flex-1 items-center justify-center p-6"><p role="alert" className="max-w-lg rounded-lg border border-line bg-danger-subtle px-3 py-2 text-fg select-text">{failed}</p></div>
+      ) : running && !result?.rows.length ? (
+        <div className="flex-1" />
+      ) : result && view === "raw" ? (
+        <Raw key={run.current} columns={result.columns} rows={result.rows} order={order} />
+      ) : result ? (
+        <Grid key={run.current} columns={result.columns} rows={result.rows} order={order} sort={sort} onSort={setSort} linked={linked} named={named} nameOf={(c, v) => names[`${lead[c]!.table} ${v}`] ?? undefined} from={trail?.row ?? null} onFollow={follow} onSee={see} onCopy={(v) => void copy(v, "Value copied")} />
       ) : (
-        <>
-          <Editor ref={editor} engine={connection.engine} text={drafts.get(connection.url) ?? ""} schema={schema} onChange={(t) => drafts.set(connection.url, t)} onRun={() => start(editor.current?.chosen() ?? null)} onStop={stop} />
-          {error && (
-            <div role="alert" className="shrink-0 border-b border-line bg-danger-subtle px-4 py-2.5 text-fg select-text">
-              <p>{error.message}</p>
-              {error.help && <p className="text-fg-secondary">{error.help}</p>}
-            </div>
-          )}
-          {notices.length > 0 && <ul className="max-h-24 shrink-0 overflow-auto border-b border-line px-4 py-2 select-text">{notices.map((n, i) => <li key={i}>{n}</li>)}</ul>}
-          {running && !result?.rows.length ? (
-            <div className="flex-1" />
-          ) : result && view === "raw" ? (
-            <Raw key={run.current} columns={result.columns} rows={result.rows} order={order} />
-          ) : result ? (
-            <Grid key={run.current} columns={result.columns} rows={result.rows} order={order} sort={sort} onSort={setSort} linked={linked} named={named} nameOf={(c, v) => names[`${lead[c]!.table} ${v}`] ?? undefined} from={trail?.row ?? null} onFollow={follow} onSee={see} onCopy={(v) => void copy(v, "Value copied")} />
-          ) : (
-            <div className="flex flex-1 items-center justify-center p-6 text-center">{running || error || status ? "" : "Pick a table, or write a query"}</div>
-          )}
-          {trail && db && schema ? (
-            <Trail db={db.id} engine={connection.engine} schema={schema} steps={trail.steps} onSteps={(steps) => setTrail(steps.length ? { ...trail, steps } : null)} onCopy={(sql) => void copy(sql, "Trail copied")} />
-          ) : (
-            view === "grid" && linked.some(Boolean) && result!.rows.length > 0 && <p className="shrink-0 border-t border-line bg-toolbar px-3.5 py-2">Click an underlined value, or press Enter on it, to walk to the row it points at.</p>
-          )}
-        </>
+        <div className="flex flex-1 items-center justify-center p-6 text-center">{running || error || status ? "" : "Pick a table, or write a query"}</div>
+      )}
+      {trail && db && schema ? (
+        <Trail db={db.id} engine={connection.engine} schema={schema} steps={trail.steps} onSteps={(steps) => setTrail(steps.length ? { ...trail, steps } : null)} onCopy={(sql) => void copy(sql, "Trail copied")} />
+      ) : (
+        view === "grid" && linked.some(Boolean) && result!.rows.length > 0 && <p className="shrink-0 border-t border-line bg-toolbar px-3.5 py-2">Click an underlined value, or press Enter on it, to walk to the row it points at.</p>
+      )}
+      {saving && (
+        <SaveQuery
+          connection={connection.url}
+          sql={saving.sql}
+          from={saving.query}
+          editing={saving.editing}
+          queries={queries}
+          inMemory={inMemory}
+          onDelete={remove}
+          onCancel={() => setSaving(null)}
+          onSaved={(q, replaced) => {
+            if (!saving.editing) editor.current?.mark(saving.from, q.id);
+            setSaving(null);
+            onQueries();
+            say({ kind: "done", text: saving.editing ? "Name saved" : replaced ? `${q.name} replaced` : `Saved as ${q.name}` });
+          }}
+        />
       )}
       {asking && (
         <Confirm title="Run this on production?" action="Run on production" onCancel={() => setAsking(null)} onConfirm={() => (setAsking(null), start(asking, true))}>

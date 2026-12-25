@@ -5,6 +5,7 @@ mod doctor;
 mod keys;
 mod map;
 mod past;
+mod queries;
 mod settings;
 mod sql;
 mod vault;
@@ -22,7 +23,9 @@ fn main() {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
             let (store, kept) = past::open(&dir, &vault::Keychain(SERVICE));
-            app.manage(keys::Keys::new(Arc::new(store), kept));
+            let store = Arc::new(store);
+            app.manage(queries::Queries(store.clone()));
+            app.manage(keys::Keys::new(store, kept));
             app.manage(connections::Book::new(dir.join("connections.json"), Box::new(vault::Keychain(SERVICE))));
             app.manage(map::Running::default());
             app.manage(doctor::Jobs::default());
@@ -59,6 +62,11 @@ fn main() {
             sql::sql_schema,
             sql::sql_look_up,
             sql::sql_names,
+            queries::saved_queries,
+            queries::save_query,
+            queries::delete_query,
+            queries::draft,
+            queries::save_draft,
             settings::settings,
             settings::save_settings,
             connections::connections,
