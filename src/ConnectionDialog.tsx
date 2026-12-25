@@ -14,12 +14,13 @@ interface Props {
   old?: Saved;
   /** How many saved queries go with it. */
   queries: number;
+  inMemory: boolean;
   onSaved: (saved: Saved) => void;
   onDeleted: () => void;
   onCancel: () => void;
 }
 
-export function ConnectionDialog({ old, queries, onSaved, onDeleted, onCancel }: Props) {
+export function ConnectionDialog({ old, queries, inMemory, onSaved, onDeleted, onCancel }: Props) {
   const [address, setAddress] = useState(old?.address ?? "");
   const [name, setName] = useState(old?.name ?? "");
   /** null until the user touches the field. */
@@ -93,6 +94,7 @@ export function ConnectionDialog({ old, queries, onSaved, onDeleted, onCancel }:
         <Segments label="Environment" value={chosen} onPick={setEnv} options={[["Local", "Local"], ["Staging", "Staging"], ["Production", "Production"]]} />
         <span className="text-[10px] font-normal">{RULES[chosen]}</span>
       </div>
+      {inMemory && <p className="font-normal text-warning-text">Your system’s keychain isn’t available, so this is only kept until you close the app.</p>}
       {problem}
     </Confirm>
   );

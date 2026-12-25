@@ -128,7 +128,7 @@ export function App() {
     connectionsApi.list().then((l) => setSaved(l.map(asConnection)), (e) => setMessage({ kind: "error", text: "Couldn’t read your connections", reason: String(e), stays: true }));
     connectionsApi.history().then((h) => {
       setInMemory(h.inMemory);
-      if (h.note) setMessage({ kind: "error", text: "History needs your attention", reason: h.note, stays: true });
+      if (h.note) setMessage({ kind: "error", text: "Your saved data needs attention", reason: h.note, stays: true });
     }, () => {});
   }, []);
 
@@ -365,7 +365,7 @@ export function App() {
         {!sql && screen === "map" && shot && node && <Inspector node={node} path={picked} total={shot.root.bytes} onOpen={setSelected} onBrowse={() => browse(prefixPattern(picked), null)} onKey={(k) => browse(prefixPattern(picked), k)} />}
       </div>
       <footer className="h-[15px] shrink-0 border-t border-line bg-elevated text-center text-[8px] leading-[14px] text-fg-faint">Go on, look inside</footer>
-      {editing && <ConnectionDialog old={editing === "new" ? undefined : editing} queries={editing === "new" ? 0 : queries.filter((q) => q.connection === `saved:${editing.id}`).length} onSaved={onSaved} onDeleted={() => editing !== "new" && onDeleted(editing.id)} onCancel={() => setEditing(null)} />}
+      {editing && <ConnectionDialog inMemory={inMemory} old={editing === "new" ? undefined : editing} queries={editing === "new" ? 0 : queries.filter((q) => q.connection === `saved:${editing.id}`).length} onSaved={onSaved} onDeleted={() => editing !== "new" && onDeleted(editing.id)} onCancel={() => setEditing(null)} />}
       {jumping && <Jump connections={servers} queries={queries} current={current} server={redis && server} onGo={go} onClose={() => setJumping(false)} />}
       {settings && <SettingsDialog now={settings} onSaved={() => (setSettings(null), setMessage({ kind: "done", text: "Settings saved" }))} onCancel={() => setSettings(null)} />}
       {leaving && (
