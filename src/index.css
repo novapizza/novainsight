@@ -1,0 +1,104 @@
+@import "tailwindcss";
+@import "@fontsource-variable/manrope";
+@import "@fontsource/jetbrains-mono/400.css";
+
+/* Roles from the Nova guide (github.com/novapizza/nova-design, STYLEGUIDE.md).
+   The kind-* and scale-* roles are NovaInsight's own: see design/STYLEGUIDE.md. */
+/* static: the map looks colours up by name at runtime, where Tailwind can't see it. */
+@theme static {
+  --font-sans: "Manrope Variable", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+  --color-background: #131313;
+  --color-content: #0e0e0e;
+  --color-toolbar: #151515;
+  --color-elevated: #1d1d1d;
+  --color-toolbar-hover: #212121;
+  --color-elevated-hover: #282828;
+  --color-line-subtle: rgba(231, 231, 231, 0.07);
+  --color-line: rgba(231, 231, 231, 0.12);
+  --color-line-strong: rgba(231, 231, 231, 0.22);
+  --color-fg: #e7e7e7;
+  --color-fg-secondary: #b4b4b4;
+  --color-fg-tertiary: #888888;
+  --color-fg-disabled: #535353;
+  --color-fg-faint: #464646;
+  --color-accent: #7440d5;
+  --color-accent-hover: #6931c8;
+  --color-on-accent: #ffffff;
+  --color-danger-subtle: #371210;
+  --color-danger-text: #e84b50;
+  --color-success-subtle: #002712;
+  --color-success-text: #6dd797;
+  --color-scrim: rgba(8, 8, 8, 0.72);
+  --color-warning-subtle: #421e00;
+  --color-warning-text: #e67a2a;
+
+  --color-on-kind: #ffffff;
+  --color-kind-string: oklch(0.38 0.012 255);
+  --color-kind-hash: oklch(0.41 0.075 215);
+  --color-kind-json: oklch(0.42 0.12 258);
+  --color-kind-set: oklch(0.43 0.08 125);
+  --color-kind-zset: oklch(0.42 0.12 345);
+  --color-kind-list: oklch(0.42 0.08 165);
+  --color-kind-stream: oklch(0.43 0.085 70);
+  --color-kind-other: oklch(0.3 0 0);
+  --color-scale-1: oklch(0.27 0.04 255);
+  --color-scale-2: oklch(0.35 0.08 255);
+  --color-scale-3: oklch(0.43 0.12 255);
+  --color-scale-4: oklch(0.52 0.16 255);
+  --color-scale-alert: #7a3c08;
+}
+html.light {
+  --color-background: #f5f5f5;
+  --color-content: #f0f0f0;
+  --color-toolbar: #f7f7f7;
+  --color-elevated: #ffffff;
+  --color-toolbar-hover: #ececec;
+  --color-elevated-hover: #f4f4f4;
+  --color-line-subtle: rgba(29, 29, 29, 0.1);
+  --color-line: rgba(29, 29, 29, 0.14);
+  --color-line-strong: rgba(29, 29, 29, 0.22);
+  --color-fg: #1d1d1d;
+  --color-fg-secondary: #575757;
+  --color-fg-tertiary: #6a6a6a;
+  --color-fg-disabled: #b1b1b1;
+  --color-fg-faint: #c1c1c1;
+  --color-danger-subtle: #ffecea;
+  --color-danger-text: #c21725;
+  --color-success-subtle: #e0f9e7;
+  --color-success-text: #007742;
+  --color-scrim: rgba(29, 29, 29, 0.45);
+  --color-warning-subtle: #ffead9;
+  --color-warning-text: #b95a00;
+
+  --color-on-kind: #1d1d1d;
+  --color-kind-string: oklch(0.86 0.01 255);
+  --color-kind-hash: oklch(0.84 0.06 215);
+  --color-kind-json: oklch(0.82 0.075 258);
+  --color-kind-set: oklch(0.87 0.08 125);
+  --color-kind-zset: oklch(0.84 0.08 345);
+  --color-kind-list: oklch(0.85 0.07 165);
+  --color-kind-stream: oklch(0.86 0.08 75);
+  --color-kind-other: oklch(0.9 0 0);
+  --color-scale-1: oklch(0.94 0.02 255);
+  --color-scale-2: oklch(0.87 0.05 255);
+  --color-scale-3: oklch(0.79 0.09 255);
+  --color-scale-4: oklch(0.7 0.13 255);
+  --color-scale-alert: #ffbf85;
+}
+
+@layer base {
+  :root { color-scheme: dark; }
+  html.light { color-scheme: light; }
+  html, body, #root { height: 100%; }
+  body {
+    @apply bg-background font-sans text-xs font-medium text-fg-secondary;
+    user-select: none;
+    -webkit-user-select: none;
+    cursor: default;
+    overflow: hidden;
+  }
+  * { scrollbar-color: var(--color-line) transparent; }
+  input, textarea { user-select: text; -webkit-user-select: text; }
+  :focus-visible { outline: 2px solid var(--color-accent); outline-offset: -2px; }
+}

@@ -1,0 +1,43 @@
+{
+  "name": "novainsight",
+  "private": true,
+  "version": "0.1.0",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "tauri": "tauri",
+    "app": "tauri dev",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:rust": "cargo test --workspace",
+    "test:db": "cargo test -p nova-engine -- --ignored",
+    "bench:map": "cargo run --release -p nova-engine --example bench_map",
+    "db:up": "node scripts/db.mjs up",
+    "db:seed": "node scripts/db.mjs seed",
+    "db:seed-big": "node scripts/db.mjs seed-big",
+    "db:status": "node scripts/db.mjs status",
+    "db:down": "node scripts/db.mjs down",
+    "db:wipe": "node scripts/db.mjs wipe"
+  },
+  "dependencies": {
+    "@fontsource-variable/manrope": "^5.3.2",
+    "@fontsource/jetbrains-mono": "^5.3.1",
+    "@tauri-apps/api": "^2.13.0",
+    "lucide-react": "^1.96.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@tauri-apps/cli": "^2.13.1",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.4.0",
+    "tailwindcss": "^4.3.5",
+    "typescript": "~6.0.3",
+    "vite": "^8.4.6",
+    "vitest": "^5.1.2"
+  }
+}

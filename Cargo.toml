@@ -1,0 +1,18 @@
+[workspace]
+resolver = "3"
+members = ["src-tauri", "crates/engine"]
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = true
+
+# Quick to rebuild. Only the Redis client is worth optimising in dev: it parses
+# every key of a scan.
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+[profile.dev.package."*"]
+opt-level = 0
+[profile.dev.package.redis]
+opt-level = 3

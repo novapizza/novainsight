@@ -1,0 +1,49 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod connections;
+mod keys;
+mod map;
+mod past;
+mod vault;
+
+use std::sync::Arc;
+
+use tauri::Manager;
+
+/// What our entries are called in the system's keychain.
+const SERVICE: &str = "NovaInsight";
+
+fn main() {
+    tauri::Builder::default()
+        .setup(|app| {
+            let dir = app.path().app_data_dir()?;
+            std::fs::create_dir_all(&dir)?;
+            let (store, kept) = past::open(&dir, &vault::Keychain(SERVICE));
+            app.manage(keys::Keys::new(Arc::new(store), kept));
+            app.manage(connections::Book::new(dir.join("connections.json"), Box::new(vault::Keychain(SERVICE))));
+            app.manage(map::Running::default());
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            map::map_start,
+            keys::connect,
+            keys::disconnect,
+            keys::set_read_only,
+            keys::find_keys,
+            keys::read_key,
+            keys::edit_key,
+            keys::delete_key,
+            keys::set_expiry,
+            keys::history,
+            keys::version,
+            keys::restore,
+            keys::watch,
+            keys::clear_history,
+            keys::history_kept,
+            connections::connections,
+            connections::save_connection,
+            connections::delete_connection,
+        ])
+        .run(tauri::generate_context!())
+        .expect("NovaInsight couldn't start");
+}

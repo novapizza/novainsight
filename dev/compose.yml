@@ -1,0 +1,29 @@
+# Local test servers. Everything binds to 127.0.0.1 on ports next to the real
+# ones, so these never clash with (or get mistaken for) another server.
+# The passwords are throwaway and only guard this machine's loopback.
+name: novainsight-dev
+services:
+  redis:
+    image: redis:8.2
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "3gb"]
+    ports: ["127.0.0.1:16379:6379"]
+    restart: unless-stopped
+    healthcheck: { test: ["CMD", "redis-cli", "ping"], interval: 2s, retries: 30 }
+  postgres:
+    image: postgres:17
+    environment: { POSTGRES_USER: nova, POSTGRES_PASSWORD: nova-dev, POSTGRES_DB: shop }
+    ports: ["127.0.0.1:15432:5432"]
+    volumes: ["pg:/var/lib/postgresql/data"]
+    restart: unless-stopped
+    healthcheck: { test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "nova", "-d", "shop"], interval: 2s, retries: 30 }
+  mssql:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    environment: { ACCEPT_EULA: "Y", MSSQL_PID: Developer, MSSQL_SA_PASSWORD: "Nova-dev-2026", MSSQL_MEMORY_LIMIT_MB: "2048" }
+    ports: ["127.0.0.1:11433:1433"]
+    volumes: ["mssql:/var/opt/mssql"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P \"$$MSSQL_SA_PASSWORD\" -Q 'select 1' -b >/dev/null"]
+      interval: 3s
+      retries: 40
+volumes: { pg: {}, mssql: {} }

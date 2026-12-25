@@ -1,0 +1,23 @@
+[package]
+name = "nova-engine"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "NovaInsight's database engine. Knows nothing about the window around it."
+
+[dependencies]
+redis = { version = "1.8.5", default-features = false, features = ["tokio-comp", "tokio-native-tls-comp"] }
+indexmap = { version = "2", features = ["serde"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+chacha20poly1305 = "0.11.0"
+blake3 = "1.8.9"
+percent-encoding = "2.3.2"
+url = "2.5.9"
+
+[dev-dependencies]
+tokio-postgres = "0.7.19"
+mssql-tds = "0.5.0"

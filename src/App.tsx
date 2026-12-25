@@ -1,0 +1,297 @@
+import { ChevronLeft, Moon, Pencil, Plus, RefreshCw, Sun, TriangleAlert } from "lucide-react";
+import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
+import { type Connection, keysApi, type KeyNode, localServers, scanMap, type Server, type Snapshot } from "./api";
+import { dominant, LEGEND, type Mode, typeLabel } from "./colours";
+import { asConnection, connectionsApi, type Saved } from "./connections";
+import { ConnectionDialog } from "./ConnectionDialog";
+import { prefixPattern } from "./edits";
+import { bytes, count, percent } from "./format";
+import { KeyMap, type Path, type Size } from "./KeyMap";
+import { Keys } from "./Keys";
+import { Logo } from "./Logo";
+import { BUTTON, ICON_BUTTON, type Message, ROW, Segments, Toast } from "./parts";
+
+const find = (root: KeyNode, path: Path) => path.reduce<KeyNode | undefined>((n, p) => n?.children.find((c) => c.name === p), root);
+
+function Fact({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div className="flex justify-between gap-3 border-b border-line-subtle px-3 py-2 text-[11px] last:border-0">
+      <dt>{label}</dt>
+      <dd className="truncate font-semibold text-fg">{children}</dd>
+    </div>
+  );
+}
+
+function Inspector({ node, path, total, onOpen, onBrowse, onKey }: { node: KeyNode; path: Path; total: number; onOpen: (p: Path) => void; onBrowse: () => void; onKey: (key: string) => void }) {
+  const never = node.keys > 0 ? node.ttl[0] / node.keys : 0;
+  const type = dominant(node, "types");
+  const mixed = node.types.filter((n) => n > node.keys * 0.01).length > 1;
+  const idle = dominant(node, "idle");
+  return (
+    <aside className="flex w-[292px] shrink-0 flex-col gap-3.5 overflow-auto border-l border-line bg-toolbar p-3.5 tabular-nums">
+      <div className="flex flex-col gap-1">
+        <h2 className="font-mono text-sm break-all text-fg select-text">{path.join(":") || "All keys"}</h2>
+        {type >= 0 && (
+          <span className="flex items-center gap-1.5">
+            <span className="size-2.5 rounded-[3px]" style={{ background: `var(${LEGEND.types[type].role})` }} />
+            {mixed ? `mostly ${typeLabel(type)}` : typeLabel(type)}
+          </span>
+        )}
+      </div>
+      <dl className="shrink-0 rounded-lg border border-line">
+        <Fact label="Memory">{bytes(node.bytes)}</Fact>
+        <Fact label="Share of all keys' memory">{percent(node.bytes, total)}</Fact>
+        <Fact label="Keys">{count(node.keys)}</Fact>
+        <Fact label="Average size">{bytes(node.keys ? node.bytes / node.keys : 0)}</Fact>
+        <Fact label="Never expire">{percent(node.ttl[0], node.keys)}</Fact>
+        <Fact label="Mostly used">{["within 1 hour", "within 1 day", "within 30 days", "longer ago"][idle] ?? "not known"}</Fact>
+      </dl>
+      {never > 0.95 && node.keys > 1000 && (
+        <p className="flex gap-2 rounded-lg border border-line bg-warning-subtle px-3 py-2.5 text-fg">
+          <TriangleAlert size={14} className="mt-px shrink-0 text-warning-text" />
+          These keys never expire. They stay in memory until something deletes them.
+        </p>
+      )}
+      <button className={`${BUTTON} self-start`} onClick={onBrowse}>Browse keys</button>
+      {node.children.length > 0 && (
+        <div className="flex flex-col">
+          <h3 className="pb-1 font-semibold text-fg">Inside</h3>
+          {node.children.slice(0, 12).map((c) => (
+            <button key={c.name} onClick={() => onOpen([...path, c.name])} className={`${ROW} h-7 hover:bg-toolbar-hover`}>
+              <span className="min-w-0 flex-1 truncate">{c.name || "(no prefix)"}</span>
+              <span className="text-[10px]">{bytes(c.bytes)}</span>
+            </button>
+          ))}
+        </div>
+      )}
+      <div className="flex flex-col gap-1">
+        <h3 className="pb-1 font-semibold text-fg">Example keys</h3>
+        {node.examples.map((k) => (
+          <button key={k} onClick={() => onKey(k)} className={`${ROW} h-7 font-mono hover:bg-toolbar-hover`}><span className="truncate">{k}</span></button>
+        ))}
+      </div>
+    </aside>
+  );
+}
+
+export function App() {
+  const [light, setLight] = useState(() => localStorage.getItem("theme") === "light");
+  const [current, setCurrent] = useState<Connection | null>(localServers[0] ?? null);
+  const [run, setRun] = useState(0);
+  const [shot, setShot] = useState<Snapshot | null>(null);
+  const [error, setError] = useState("");
+  const [size, setSize] = useState<Size>("bytes");
+  const [mode, setMode] = useState<Mode>("types");
+  const [zoom, setZoom] = useState<Path>([]);
+  const [selected, setSelected] = useState<Path>([]);
+  const [screen, setScreen] = useState<"map" | "keys">("map");
+  const [saved, setSaved] = useState<Connection[]>([]);
+  /** The dialog: a connection to edit, or "new". */
+  const [editing, setEditing] = useState<Saved | "new" | null>(null);
+  const [inMemory, setInMemory] = useState(false);
+  const [server, setServer] = useState<Server | null>(null);
+  const [serverError, setServerError] = useState("");
+  const [readOnly, setReadOnly] = useState(false);
+  const [search, setSearch] = useState("");
+  const [openKey, setOpenKey] = useState<string | null>(null);
+  const [message, setMessage] = useState<Message | null>(null);
+  const closeMessage = useCallback(() => setMessage(null), []);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle("light", light);
+    localStorage.setItem("theme", light ? "light" : "dark");
+  }, [light]);
+
+  useEffect(() => {
+    connectionsApi.list().then((l) => setSaved(l.map(asConnection)), (e) => setMessage({ kind: "error", text: "Couldn’t read your connections", reason: String(e), stays: true }));
+    connectionsApi.history().then((h) => {
+      setInMemory(h.inMemory);
+      if (h.note) setMessage({ kind: "error", text: "History needs your attention", reason: h.note, stays: true });
+    }, () => {});
+  }, []);
+
+  useEffect(() => {
+    setShot(null);
+    setError("");
+    if (current) return scanMap(current.url, setShot, setError);
+  }, [current, run]);
+
+  // The connection the Keys screen works through. Production starts read only.
+  useEffect(() => {
+    setServer(null);
+    setServerError("");
+    if (!current) return;
+    const locked = current.env === "Production";
+    setReadOnly(locked);
+    let live = true;
+    const opened = keysApi.connect(current.url, locked);
+    opened.then((s) => live && setServer(s), (e) => live && setServerError(String(e)));
+    return () => {
+      live = false;
+      opened.then((s) => keysApi.disconnect(s.id), () => {});
+    };
+  }, [current]);
+
+  const lock = (on: boolean) => {
+    if (server) keysApi.setReadOnly(server.id, on).then(() => setReadOnly(on), (e) => setMessage({ kind: "error", text: "Couldn’t change that", reason: String(e) }));
+  };
+  const browse = (text: string, key: string | null) => {
+    setSearch(text);
+    setOpenKey(key);
+    setScreen("keys");
+  };
+
+  const open = (c: Connection) => {
+    if (c !== current) {
+      setSearch("");
+      setOpenKey(null);
+      // An Undo left on screen would reach for the connection just closed.
+      setMessage(null);
+    }
+    setZoom([]);
+    setSelected([]);
+    setCurrent(c);
+    setRun((n) => n + 1);
+  };
+  const onSaved = (s: Saved) => {
+    const c = asConnection(s);
+    const isNew = editing === "new";
+    setSaved((l) => (isNew ? [...l, c] : l.map((o) => (o.saved?.id === s.id ? c : o))));
+    setEditing(null);
+    // The open connection reopens with what changed.
+    if (isNew || current?.saved?.id === s.id) open(c);
+    else setMessage({ kind: "done", text: "Connection saved" });
+  };
+  const onDeleted = (id: string) => {
+    setSaved((l) => l.filter((o) => o.saved?.id !== id));
+    setEditing(null);
+    if (current?.saved?.id === id) setCurrent(null);
+    setMessage({ kind: "done", text: "Connection deleted" });
+  };
+  const zoomTo = useCallback((p: Path) => {
+    setZoom(p);
+    setSelected(p);
+  }, []);
+
+  // A prefix can drop out of a later picture; fall back to one that's there.
+  const zoomed = (shot && find(shot.root, zoom)) || shot?.root;
+  const zoomPath = useMemo(() => (shot && find(shot.root, zoom) ? zoom : []), [shot, zoom]);
+  const picked = shot && find(shot.root, selected) ? selected : [];
+  const node = shot && find(shot.root, picked);
+  const legend = LEGEND[mode].filter((_, i) => mode !== "types" || (shot?.root.types[i] ?? 0) > 0);
+  const servers = [...saved, ...localServers];
+
+  return (
+    <div className="flex h-full flex-col">
+      <header className="flex h-[53px] shrink-0 items-center gap-2 border-b border-line bg-toolbar px-2.5">
+        <Logo />
+        <h1 className="mr-8 text-[21px] font-extrabold text-fg">NovaInsight</h1>
+        <nav aria-label="Screens" className="mr-auto"><Segments label="Screen" hideLabel value={screen} onPick={setScreen} options={[["map", "Map"], ["keys", "Keys"]]} /></nav>
+        <button className={ICON_BUTTON} aria-label={light ? "Switch to dark" : "Switch to light"} onClick={() => setLight(!light)}>
+          {light ? <Sun size={16} /> : <Moon size={16} />}
+        </button>
+      </header>
+      <div className="flex min-h-0 flex-1">
+        <nav className="flex w-54 shrink-0 flex-col gap-1 overflow-auto border-r border-line bg-toolbar p-2.5">
+          <h2 className="px-2.5 py-1 font-semibold text-fg">Connections</h2>
+          {servers.map((c) => (
+            <div key={c.url} className="group relative shrink-0">
+              <button aria-current={c === current} onClick={() => open(c)} className={`${ROW} h-10 ${c.saved ? "pr-9!" : ""} ${c === current ? "bg-accent text-on-accent" : "hover:bg-toolbar-hover"}`}>
+              <span className="min-w-0">
+                <span className={`block truncate ${c === current ? "" : "text-fg"}`}>{c.name}</span>
+                <span className="block truncate text-[10px]">{c.detail}</span>
+              </span>
+            </button>
+              {c.saved && (
+                <button aria-label={`Edit ${c.name}`} onClick={() => setEditing(c.saved!)} className={`absolute top-2 right-1.5 flex size-6 items-center justify-center rounded-md opacity-0 group-hover:opacity-100 focus-visible:opacity-100 ${c === current ? "text-on-accent hover:bg-accent-hover" : "hover:text-fg"}`}>
+                  <Pencil size={14} />
+                </button>
+              )}
+            </div>
+          ))}
+          <button className={`${BUTTON} mt-2`} onClick={() => setEditing("new")}><Plus size={16} /> Add connection</button>
+          {screen === "map" && shot && <h2 className="px-2.5 pt-3.5 pb-1 font-semibold text-fg">Biggest prefixes</h2>}
+          {screen === "map" && shot?.root.children.slice(0, 20).map((g) => (
+            <button key={g.name} onClick={() => zoomTo([g.name])} className={`${ROW} h-7 hover:bg-toolbar-hover`}>
+              <span className="min-w-0 flex-1 truncate">{g.name || "(no prefix)"}</span>
+              <span className="text-[10px] tabular-nums">{bytes(g.bytes)}</span>
+            </button>
+          ))}
+        </nav>
+        {screen === "keys" && (
+          <main className="flex min-w-0 flex-1">
+            {server && current ? (
+              <Keys key={server.id} server={server} env={current.env} readOnly={readOnly} onReadOnly={lock} search={search} onSearch={setSearch} open={openKey} onOpen={setOpenKey} say={setMessage} inMemory={inMemory} />
+            ) : (
+              <div className="flex flex-1 items-center justify-center bg-content p-6">
+                {serverError ? <p role="alert" className="max-w-lg rounded-lg border border-line bg-danger-subtle px-3 py-2 text-fg select-text">{serverError}</p> : current ? "Connecting…" : "Pick or add a connection to see its keys"}
+              </div>
+            )}
+          </main>
+        )}
+        {screen === "map" && <main className="flex min-w-0 flex-1 flex-col bg-content">
+          <div className="flex shrink-0 flex-wrap items-center gap-x-10 gap-y-2.5 border-b border-line bg-toolbar p-2.5">
+            <Segments label="Size" value={size} onPick={setSize} options={[["bytes", "Memory"], ["keys", "Keys"]]} />
+            <Segments label="Colour" value={mode} onPick={setMode} options={[["types", "Type"], ["ttl", "Expiry"], ["idle", "Last used"]]} />
+            <button className={`${BUTTON} ml-auto`} disabled={!current} onClick={() => setRun((n) => n + 1)}>
+              <RefreshCw size={16} /> Scan again
+            </button>
+          </div>
+          {shot && zoomed && zoomed.keys > 0 ? (
+            <>
+              <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-2 px-3.5 pt-2.5">
+                <div className="mr-auto flex h-8 items-center gap-2">
+                  {zoomPath.length > 0 && (
+                    <button className={ICON_BUTTON} aria-label="Back" onClick={() => zoomTo(zoomPath.slice(0, -1))}>
+                      <ChevronLeft size={16} />
+                    </button>
+                  )}
+                  <h2 className="text-sm font-semibold text-fg">{zoomPath.length ? `${zoomPath.join(":")}, ${bytes(zoomed.bytes)}` : `Where ${bytes(zoomed.bytes)} of memory goes`}</h2>
+                </div>
+                {legend.map((l) => (
+                  <span key={l.role} className="flex items-center gap-1.5 text-[11px]">
+                    <span className="size-2.5 rounded-[3px]" style={{ background: `var(${l.role})` }} />
+                    {l.label}
+                  </span>
+                ))}
+              </div>
+              <div className="min-h-0 flex-1 p-2.5">
+                <div className="relative h-full">
+                  <KeyMap root={zoomed} rootPath={zoomPath} size={size} mode={mode} selected={picked} light={light} onSelect={setSelected} onZoom={zoomTo} />
+                </div>
+              </div>
+            </>
+          ) : (
+            <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
+              {error ? (
+                <p role="alert" className="max-w-lg rounded-lg border border-line bg-danger-subtle px-3 py-2 text-fg select-text">{error}</p>
+              ) : !current ? (
+                "Pick or add a connection to see its map"
+              ) : shot ? (
+                "This database has no keys"
+              ) : (
+                "Reading the first keys…"
+              )}
+            </div>
+          )}
+          {shot && (
+            <footer className="shrink-0 border-t border-line bg-toolbar text-[10px] tabular-nums">
+              <div className="h-0.5 bg-fg-tertiary" style={{ width: shot.done ? 0 : `${Math.min(100, (shot.scanned / Math.max(1, shot.totalKeys)) * 100)}%` }} />
+              <div className="flex flex-wrap gap-x-6 gap-y-1 px-3.5 py-1.5">
+                <span>{count(shot.totalKeys)} keys</span>
+                <span>{bytes(shot.usedMemory)} used by Redis {shot.version}</span>
+                {error && <span role="alert" className="text-danger-text">{error}</span>}
+                {shot.missing.map((m) => <span key={m} className="text-warning-text">{m}</span>)}
+                <span className="ml-auto">{shot.done ? `Scanned in ${(shot.elapsedMs / 1000).toFixed(1)}s, sizes estimated from a sample` : error ? "Scan stopped" : `Scanning, ${count(shot.scanned)} of ${count(shot.totalKeys)}`}</span>
+              </div>
+            </footer>
+          )}
+        </main>}
+        {screen === "map" && shot && node && <Inspector node={node} path={picked} total={shot.root.bytes} onOpen={setSelected} onBrowse={() => browse(prefixPattern(picked), null)} onKey={(k) => browse(prefixPattern(picked), k)} />}
+      </div>
+      <footer className="h-[15px] shrink-0 border-t border-line bg-elevated text-center text-[8px] leading-[14px] text-fg-faint">Go on, look inside</footer>
+      {editing && <ConnectionDialog old={editing === "new" ? undefined : editing} onSaved={onSaved} onDeleted={() => editing !== "new" && onDeleted(editing.id)} onCancel={() => setEditing(null)} />}
+      {message && <Toast message={message} onClose={closeMessage} />}
+    </div>
+  );
+}

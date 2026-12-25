@@ -1,0 +1,67 @@
+# NovaInsight
+
+A desktop client for Redis, PostgreSQL and SQL Server. So far it has two Redis screens: the keyspace map, and Keys for viewing and editing.
+
+Tauri 2 with a Rust engine, React 19 and Tailwind 4. The look follows [nova-design](https://github.com/novapizza/nova-design); what differs is in [design/STYLEGUIDE.md](design/STYLEGUIDE.md).
+
+## Run it
+
+You need Rust and Node. The first Rust build takes a few minutes.
+
+```bash
+npm install
+npm run dev        # the interface in a browser at localhost:1430, with made-up data. No Rust, no servers
+npm run app        # the real desktop app
+```
+
+## Test servers
+
+Docker runs them. On Windows that is Docker inside WSL (`NOVA_WSL_DISTRO`, default `Ubuntu`), so Docker Desktop isn't needed.
+
+```bash
+npm run db:up        # start all three and wait until they answer
+npm run db:seed      # fill them with a sample shop, from scratch
+npm run db:seed-big  # 5 million Redis keys, for speed work. Needs about 2 GB of memory
+npm run db:status
+npm run db:down      # stop, keep the PostgreSQL and SQL Server data. Redis starts empty
+npm run db:wipe      # delete the servers and their data
+```
+
+| Server | Address | Sign in |
+|---|---|---|
+| Redis 8.2 | `redis://127.0.0.1:16379/0`, big one in `/1` | none |
+| PostgreSQL 17 | `127.0.0.1:15432`, database `shop` | `nova` / `nova-dev` |
+| SQL Server 2022 Developer | `127.0.0.1,11433`, database `Billing` | `sa` / `Nova-dev-2026` |
+
+They listen on this machine only. SQL Server Developer edition is licensed for development and testing, not production.
+
+## Saved connections
+
+They're in `connections.json` in the app's data folder, without passwords. Those are in the system's keychain (Credential Manager on Windows, Keychain on Mac, Secret Service on Linux). The interface can set a password but never read one back.
+
+## How editing works
+
+- Edits wait until you press Write. All changes to a key go in one transaction, and only if nobody changed those rows since you opened them.
+- Every write saves the old value first, so it can be undone or restored.
+- History holds those saved values, plus every change seen while you watch a key (checked once a second, while the app is open). It keeps the newest 200 versions of each key.
+- History is a SQLite file, `history.db`, in the app's data folder. Values are encrypted (XChaCha20-Poly1305) and key and server names are stored as keyed hashes. Times, row counts and value sizes stay readable.
+- The encryption key is in the system's keychain, entry `history` of `NovaInsight`. If it's lost, the old file can't be read: the app keeps it as `history-locked-1.db` and starts a new one. Without a keychain, history is kept in memory only.
+- "Clear history" removes one key's versions.
+- Production connections open read only. The engine enforces it, not just the interface. An address that isn't this computer counts as production unless you pick something else.
+- Keys over 4 MB can be edited, but not watched, deleted or restored here.
+
+## Tests
+
+```bash
+npm test             # interface
+npm run test:rust    # engine, no servers needed
+npm run test:db      # engine against the test servers
+npm run bench:map    # the map's speed targets, on the 5 million keys
+```
+
+## Layout
+
+- `crates/engine`: talks to the databases. Knows nothing about the window.
+- `src-tauri`: the window, and the commands the interface can call.
+- `src`: the interface. `api.ts` is the only file that knows whether the engine or `mock.ts` answers.
+- `dev`, `scripts/db.mjs`: the test servers.

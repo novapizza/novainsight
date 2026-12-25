@@ -1,0 +1,412 @@
+//! The keyspace map: which key prefixes use the memory.
+//!
+//! SCAN walks hash buckets, so the keys it returns come in an order unrelated
+//! to their names. Any part of a scan is therefore a fair sample of the whole,
+//! and the map can show a picture early and sharpen it as the scan goes on:
+//! a prefix's key count is its share of the keys seen so far times DBSIZE.
+//!
+//! Type, expiry, last use and size cost one command each per key, so they are
+//! read for a sample only: the first keys of every prefix, then one in
+//! `SAMPLE_STRIDE`. Everything here is read-only and leaves a key's last-used
+//! time alone.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use redis::aio::{ConnectionLike, MultiplexedConnection};
+use redis::{AsyncConnectionConfig, Client, Pipeline, Value, cmd, pipe};
+use serde::Serialize;
+
+const DEPTH: usize = 3;
+/// Keys per SCAN call. Redis serves nobody else during a call, so this bounds
+/// the delay the scan adds for other clients.
+const SCAN_COUNT: usize = 500;
+/// Keys whose details are read in one pipeline, for the same reason.
+const DETAIL_BATCH: usize = 25;
+/// The client library gives up after half a second by default, which a busy
+/// server or a slow link can take for one honest reply.
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const REPLY_TIMEOUT: Duration = Duration::from_secs(15);
+const SAMPLE_FIRST: u64 = 48;
+const SAMPLE_STRIDE: u64 = 50;
+/// Distinct names kept under one prefix. Later ones share a single entry, so a
+/// keyspace of unique names can't grow the tree without bound.
+const MAX_CHILDREN: usize = 400;
+/// Children sent to the UI per prefix; the rest are added up into one.
+const SHOWN_CHILDREN: usize = 40;
+const EXAMPLES: usize = 6;
+const OVERFLOW: &str = "(other names)";
+
+/// Order of `Node::types`. The UI's `TYPES` list matches it.
+pub const TYPES: [&str; 8] = ["string", "hash", "json", "set", "zset", "list", "stream", "other"];
+
+#[derive(Debug, thiserror::Error)]
+pub enum MapError {
+    #[error("This isn’t a Redis address. Use redis://host:6379/0, or rediss:// for a server with TLS.")]
+    Address,
+    #[error("Couldn’t connect to Redis. {0}")]
+    Connect(redis::RedisError),
+    #[error("Redis stopped the scan: {0}")]
+    Scan(#[from] redis::RedisError),
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Snapshot {
+    pub version: String,
+    /// Memory the server reports for everything, all databases and overhead included.
+    pub used_memory: u64,
+    pub total_keys: u64,
+    pub scanned: u64,
+    pub elapsed_ms: u64,
+    pub done: bool,
+    /// Why part of the picture is missing (an ACL that forbids a command, …).
+    pub missing: Vec<String>,
+    pub root: Node,
+}
+
+/// One prefix. Every number is an estimate for the whole database.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Node {
+    pub name: String,
+    pub keys: f64,
+    pub bytes: f64,
+    /// Keys per type, in the order of [`TYPES`].
+    pub types: [f64; 8],
+    /// Keys by time left: never expires, under an hour, under a day, longer.
+    pub ttl: [f64; 4],
+    /// Keys by last use: within an hour, a day, 30 days, longer ago.
+    pub idle: [f64; 4],
+    pub examples: Vec<String>,
+    pub children: Vec<Node>,
+}
+
+#[derive(Default)]
+struct Branch {
+    seen: u64,
+    sampled: u64,
+    bytes: u64,
+    types: [u64; 8],
+    ttl: [u64; 4],
+    idle: [u64; 4],
+    examples: Vec<String>,
+    children: HashMap<String, Branch>,
+}
+
+struct Detail {
+    kind: usize,
+    ttl: usize,
+    idle: Option<usize>,
+    bytes: u64,
+}
+
+/// What this server lets us read, checked once up front.
+struct Can {
+    memory: bool,
+    idle: bool,
+}
+
+/// Scan the database `url` points at. `on_snapshot` gets a picture about every
+/// `every`, and a last one with `done` set unless `stop` ended the scan early.
+pub async fn scan(url: &str, every: Duration, stop: &AtomicBool, mut on_snapshot: impl FnMut(Snapshot)) -> Result<(), MapError> {
+    let client = Client::open(url).map_err(|_| MapError::Address)?;
+    let config = AsyncConnectionConfig::new().set_connection_timeout(Some(CONNECT_TIMEOUT)).set_response_timeout(Some(REPLY_TIMEOUT));
+    let mut con = client.get_multiplexed_async_connection_with_config(&config).await.map_err(MapError::Connect)?;
+
+    let info: String = cmd("INFO").query_async(&mut con).await?;
+    let field = |name: &str| info.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(':')).unwrap_or("").trim().to_owned();
+    let version = field("redis_version");
+    let used_memory = field("used_memory").parse().unwrap_or(0);
+    let mut missing = Vec::new();
+    let can = check(&mut con, &field("maxmemory_policy"), &mut missing).await?;
+
+    let started = Instant::now();
+    let mut last = started;
+    let mut first = true;
+    let mut root = Branch::default();
+    let (mut scanned, mut cursor) = (0u64, 0u64);
+    loop {
+        let (next, keys): (u64, Vec<Vec<u8>>) = cmd("SCAN").arg(cursor).arg("COUNT").arg(SCAN_COUNT).query_async(&mut con).await?;
+        let mut picked: Vec<(Vec<u8>, Vec<String>)> = Vec::new();
+        for key in keys {
+            scanned += 1;
+            let name = String::from_utf8_lossy(&key);
+            let path = prefix(&name);
+            let (branch, path) = root.at(path);
+            branch.seen += 1;
+            if branch.examples.len() < EXAMPLES {
+                branch.examples.push(name.into_owned());
+            }
+            if branch.seen <= SAMPLE_FIRST || branch.seen % SAMPLE_STRIDE == 0 {
+                picked.push((key, path));
+            }
+        }
+        for batch in picked.chunks(DETAIL_BATCH) {
+            for ((_, path), detail) in batch.iter().zip(details(&mut con, batch, &can).await?) {
+                // None: the key expired between SCAN and here.
+                if let Some(d) = detail {
+                    root.at(path.clone()).0.add(&d);
+                }
+            }
+        }
+        cursor = next;
+        let done = cursor == 0;
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        // The first picture comes sooner than the rest: an empty map helps nobody.
+        if done || last.elapsed() >= if first { every / 2 } else { every } {
+            let total_keys: u64 = cmd("DBSIZE").query_async(&mut con).await?;
+            let scale = if done || scanned == 0 { 1.0 } else { (total_keys as f64 / scanned as f64).max(1.0) };
+            on_snapshot(Snapshot {
+                version: version.clone(),
+                used_memory,
+                total_keys,
+                scanned,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                done,
+                missing: missing.clone(),
+                root: root.node(String::new(), scale),
+            });
+            first = false;
+            last = Instant::now();
+        }
+        if done {
+            return Ok(());
+        }
+    }
+}
+
+async fn check(con: &mut MultiplexedConnection, policy: &str, missing: &mut Vec<String>) -> Result<Can, MapError> {
+    const PROBE: &str = "novainsight:probe:no-such-key";
+    let mut allowed = async |c: &str, sub: &str| match cmd(c).arg(sub).arg(PROBE).query_async::<Value>(con).await {
+        Ok(_) => Ok(true),
+        // A refused command is an answer; a broken connection isn't.
+        Err(e) if e.is_io_error() || e.is_connection_dropped() => Err(e),
+        // Redis 8 answers OBJECT on a missing key with an error of its own.
+        Err(e) => Ok(e.to_string().to_lowercase().contains("no such key")),
+    };
+    let memory = allowed("MEMORY", "USAGE").await?;
+    // Under an LFU policy Redis counts uses and keeps no last-used time.
+    let lfu = policy.contains("lfu");
+    let idle = !lfu && allowed("OBJECT", "IDLETIME").await?;
+    if !memory {
+        missing.push("This user may not run MEMORY USAGE, so sizes are missing.".into());
+    }
+    if !idle {
+        missing.push(if lfu { "This server uses an LFU policy, which keeps no last-used time.".into() } else { "This user may not run OBJECT IDLETIME, so last use is missing.".into() });
+    }
+    Ok(Can { memory, idle })
+}
+
+async fn details(con: &mut MultiplexedConnection, batch: &[(Vec<u8>, Vec<String>)], can: &Can) -> Result<Vec<Option<Detail>>, MapError> {
+    let mut p: Pipeline = pipe();
+    for (key, _) in batch {
+        p.cmd("TYPE").arg(key).cmd("PTTL").arg(key);
+        if can.memory {
+            p.cmd("MEMORY").arg("USAGE").arg(key);
+        }
+        if can.idle {
+            p.cmd("OBJECT").arg("IDLETIME").arg(key);
+        }
+    }
+    let per = 2 + can.memory as usize + can.idle as usize;
+    // Raw replies: one key's error must not lose the other keys' answers.
+    let replies = con.req_packed_commands(&p, 0, batch.len() * per).await?;
+    Ok(replies.chunks(per).map(|r| read_detail(r, can)).collect())
+}
+
+fn read_detail(r: &[Value], can: &Can) -> Option<Detail> {
+    let kind = match r.first()? {
+        Value::SimpleString(s) => match s.as_str() {
+            "none" => return None,
+            "ReJSON-RL" => 2,
+            other => TYPES.iter().position(|t| *t == other).unwrap_or(7),
+        },
+        _ => return None,
+    };
+    let int = |v: Option<&Value>| match v {
+        Some(Value::Int(n)) => Some(*n),
+        _ => None,
+    };
+    const HOUR: i64 = 3600;
+    let ttl = match int(r.get(1))? {
+        -2 => return None,
+        ms if ms < 0 => 0,
+        ms if ms < HOUR * 1000 => 1,
+        ms if ms < 24 * HOUR * 1000 => 2,
+        _ => 3,
+    };
+    let bytes = if can.memory { int(r.get(2))? as u64 } else { 0 };
+    let idle = if can.idle { int(r.last()) } else { None }.map(|s| match s {
+        s if s < HOUR => 0,
+        s if s < 24 * HOUR => 1,
+        s if s < 30 * 24 * HOUR => 2,
+        _ => 3,
+    });
+    Some(Detail { kind, ttl, idle, bytes })
+}
+
+impl Branch {
+    /// The branch for `path`, and the path it ended up at once full prefixes
+    /// sent new names to the shared entry.
+    fn at(&mut self, path: Vec<String>) -> (&mut Branch, Vec<String>) {
+        let mut b = self;
+        let mut taken = Vec::with_capacity(path.len());
+        for part in path {
+            if b.children.len() >= MAX_CHILDREN && !b.children.contains_key(&part) {
+                taken.push(OVERFLOW.to_owned());
+                return (b.children.entry(OVERFLOW.to_owned()).or_default(), taken);
+            }
+            taken.push(part.clone());
+            b = b.children.entry(part).or_default();
+        }
+        (b, taken)
+    }
+
+    fn add(&mut self, d: &Detail) {
+        self.sampled += 1;
+        self.bytes += d.bytes;
+        self.types[d.kind] += 1;
+        self.ttl[d.ttl] += 1;
+        if let Some(i) = d.idle {
+            self.idle[i] += 1;
+        }
+    }
+
+    fn node(&self, name: String, scale: f64) -> Node {
+        let keys = self.seen as f64 * scale;
+        // Each sampled key stands for this many keys of its own prefix.
+        let each = if self.sampled == 0 { 0.0 } else { keys / self.sampled as f64 };
+        let mut own = Node {
+            name,
+            keys,
+            bytes: self.bytes as f64 * each,
+            types: self.types.map(|n| n as f64 * each),
+            ttl: self.ttl.map(|n| n as f64 * each),
+            idle: self.idle.map(|n| n as f64 * each),
+            examples: self.examples.clone(),
+            children: Vec::new(),
+        };
+        if self.children.is_empty() {
+            return own;
+        }
+        let mut children: Vec<Node> = self.children.iter().map(|(n, b)| b.node(n.clone(), scale)).collect();
+        if self.seen > 0 {
+            children.push(Node { name: "(directly here)".into(), ..own.clone() });
+        }
+        own = Node { name: own.name, ..Node::default() };
+        children.sort_by(|a, b| b.bytes.total_cmp(&a.bytes).then(b.keys.total_cmp(&a.keys)));
+        if children.len() > SHOWN_CHILDREN {
+            let rest = children.split_off(SHOWN_CHILDREN - 1);
+            let mut more = Node { name: format!("({} smaller)", rest.len()), ..Node::default() };
+            rest.iter().for_each(|n| more.merge(n));
+            children.push(more);
+        }
+        children.iter().for_each(|n| own.merge(n));
+        own.children = children;
+        own
+    }
+}
+
+impl Node {
+    fn merge(&mut self, n: &Node) {
+        fn sum<const N: usize>(a: &mut [f64; N], b: &[f64; N]) {
+            a.iter_mut().zip(b).for_each(|(a, b)| *a += b);
+        }
+        self.keys += n.keys;
+        self.bytes += n.bytes;
+        sum(&mut self.types, &n.types);
+        sum(&mut self.ttl, &n.ttl);
+        sum(&mut self.idle, &n.idle);
+        let room = EXAMPLES.saturating_sub(self.examples.len());
+        self.examples.extend(n.examples.iter().take(room.min(2)).cloned());
+    }
+}
+
+/// The prefix a key belongs to: up to [`DEPTH`] parts, with ids folded into `*`.
+/// `user:4821:cart` → `user`, `*`, `cart`; `session:web:a91f07c2` → `session`, `web`.
+fn prefix(key: &str) -> Vec<String> {
+    let mut path: Vec<String> = key.split(':').take(DEPTH).map(|p| if is_id(p) { "*".to_owned() } else { p.to_owned() }).collect();
+    while path.last().is_some_and(|p| p == "*") {
+        path.pop();
+    }
+    path
+}
+
+/// Numbers, UUIDs and other hex strings long enough not to be words.
+fn is_id(p: &str) -> bool {
+    let digits = p.bytes().filter(u8::is_ascii_digit).count();
+    !p.is_empty() && (digits == p.len() || (digits > 0 && p.len() >= 8 && p.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') && !looks_like_date(p)))
+}
+
+fn looks_like_date(p: &str) -> bool {
+    let b = p.as_bytes();
+    b.len() == 10 && b[4] == b'-' && b[7] == b'-'
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_bad_address_says_what_a_good_one_looks_like() {
+        let e = scan("hello", Duration::ZERO, &AtomicBool::new(false), |_| {}).await.unwrap_err();
+        assert!(e.to_string().contains("redis://host:6379/0"));
+    }
+
+    fn path(key: &str) -> String {
+        prefix(key).join("/")
+    }
+
+    #[test]
+    fn folds_ids_and_keeps_words() {
+        assert_eq!(path("user:4821:cart"), "user/*/cart");
+        assert_eq!(path("session:web:a91f07c2"), "session/web");
+        assert_eq!(path("job:3f2b8c1e-9a4d-4c1b-8f0e-2d6a7b9c0d1e"), "job");
+        assert_eq!(path("orders:stream"), "orders/stream");
+        assert_eq!(path("cart:abandoned:2026-11:77"), "cart/abandoned/2026-11");
+        assert_eq!(path("daily:2026-12-24"), "daily/2026-12-24");
+        assert_eq!(path("feedback"), "feedback");
+        assert_eq!(path("12345"), "");
+        assert_eq!(path(""), "");
+    }
+
+    #[test]
+    fn scales_a_sample_to_the_whole() {
+        let mut root = Branch::default();
+        let (b, _) = root.at(prefix("cache:page:1"));
+        b.seen = 100;
+        for bytes in [100, 300] {
+            b.add(&Detail { kind: 0, ttl: 1, idle: Some(0), bytes });
+        }
+        // A tenth of the keys were seen: 1000 keys of 200 bytes on average.
+        let n = root.node(String::new(), 10.0);
+        assert_eq!((n.keys, n.bytes), (1000.0, 200_000.0));
+        assert_eq!(n.types[0], 1000.0);
+        assert_eq!(n.children[0].children[0].name, "page");
+    }
+
+    #[test]
+    fn a_flood_of_names_stays_bounded_and_loses_nothing() {
+        let mut root = Branch::default();
+        for i in 0..5000 {
+            root.at(prefix(&format!("user:name{i}x"))).0.seen += 1;
+        }
+        assert_eq!(root.children["user"].children.len(), MAX_CHILDREN + 1);
+        let n = root.node(String::new(), 1.0);
+        assert_eq!(n.keys, 5000.0);
+        assert_eq!(n.children[0].children.len(), SHOWN_CHILDREN);
+    }
+
+    #[test]
+    fn a_prefix_that_is_also_a_key_shows_both() {
+        let mut root = Branch::default();
+        root.at(prefix("cart")).0.seen = 2;
+        root.at(prefix("cart:active")).0.seen = 3;
+        let cart = &root.node(String::new(), 1.0).children[0];
+        assert_eq!(cart.keys, 5.0);
+        assert!(cart.children.iter().any(|c| c.name == "(directly here)" && c.keys == 2.0));
+    }
+}

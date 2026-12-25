@@ -1,0 +1,39 @@
+# NovaInsight style guide
+
+Follows the [Nova style guide](https://github.com/novapizza/nova-design/blob/main/STYLEGUIDE.md). This file holds only what is NovaInsight's own.
+
+## Extra colour roles
+
+Values are in `src/index.css`. The user's data brings the colour, so these appear on data only.
+
+- `kind-*`: one per Redis type (string, hash, JSON, set, sorted set, list, stream, other).
+- `scale-1` to `scale-4`: more or less of one thing, such as time left or last use.
+- `scale-alert`: keys that never expire.
+- `on-kind`: text on any of these.
+
+## Words
+
+- Prefix: the shared start of key names (`cache:page`). Never "namespace" or "folder".
+- Map: the view of prefixes by size. Scan: reading a database to draw it.
+- Write: send edits to Redis. Never "save", which is what History does.
+- Version: one saved state of a key. Restore: put a whole version back. Undo: reverse the last write only.
+- Watch: record a key's changes while the app is open.
+- Read only and Allow edits: the two states of a production connection. The button names the state, the dialog names the action.
+- Keychain: the system's store for secrets, whatever each system calls it.
+
+## Edits
+
+- An unsaved value has a `warning-text` border and says what it was.
+- Writes to production always show each change in a dialog first.
+
+## Sign-off
+
+"Go on, look inside" (draft).
+
+## Differs from Nova
+
+| What | Nova says | NovaInsight | Why |
+|---|---|---|---|
+| Keys, values and SQL | Manrope only | JetBrains Mono | Spaces, dashes and look-alike letters matter in them |
+| Title bar | Tools in the window's title bar | The system's own title bar, with Nova's top bar under it | Not built yet |
+| Logo and app icon | Made by the nova-design icons pipeline | Drafts | Waiting for the real mark |
