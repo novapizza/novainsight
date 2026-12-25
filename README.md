@@ -63,6 +63,7 @@ They're encrypted in `history.db` in the app's data folder, like history. A `con
 - Ctrl or ⌘ K searches the tables, keys, queries and commands of every connection. Words can come in any order, and also match the connection or schema.
 - When you start typing, it connects read only to each connection to read its tables. They're kept until the app closes. Keys are searched on each Redis from two characters on, for about a second and a half, so on a big database the count ends in "+".
 - Queries are those you saved, and the last 100 that worked, until the app closes. Picking one puts it in the editor without running it.
+- On the map, a colour in the legend shows only the keys of that type, expiry or last use, such as those that never expire. Counts are the scan's estimates and sizes a share of each prefix's. Browse keys then lists only those keys, checking each one on the server.
 
 ## Limits
 
@@ -90,11 +91,11 @@ They're encrypted in `history.db` in the app's data folder, like history. A `con
 
 ## Addresses
 
-The connection dialog says how safe an address is.
+The connection dialog says how safe an address is. "Host and user" builds the address from fields, with a box for TLS on Redis and one to skip the certificate check. Addresses with other settings, sockets or connection strings stay under "Address".
 
-- Redis: `redis://user@host:6379/0`, or `rediss://` for TLS. `#insecure` at the end encrypts without checking the certificate.
+- Redis and Valkey: `redis://user@host:6379/0`, or `rediss://` for TLS. The engine tells them apart by what the server reports, and shows Valkey's own version rather than the Redis one it reports too. `#insecure` at the end encrypts without checking the certificate.
 - PostgreSQL: `postgres://user@host:5432/database`. A server that isn't this computer needs a certificate your system trusts. `?sslmode=require` encrypts without checking it. This is stricter than `psql`.
-- Redis and PostgreSQL: `?sslrootcert=` and a full path trusts the certificates in that file too, such as a cloud provider's.
+- Redis and PostgreSQL: `?sslrootcert=` and a full path trusts the certificates in that file too, such as a cloud provider's. For Amazon RDS that is the region's bundle, for example `ap-southeast-1-bundle.pem`. PostgreSQL checks certificates the way `psql` does rather than with the system's own check, since macOS refuses the certificates RDS gives out: they have no extended key usage.
 - SQL Server: `sqlserver://user@host:1433/database`, or a connection string like `Server=…;Database=…;User Id=…`, which is turned into an address. `?serverCertificate=` and a full path accepts exactly the certificate in that file, `?trustServerCertificate=true` skips the check, `?encrypt=strict` asks for TDS 8, `?instance=NAME` finds a named instance. Without a user it signs in with your Windows account. Entra ID isn't supported yet.
 
 ## Tests

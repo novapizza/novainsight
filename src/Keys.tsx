@@ -1,9 +1,10 @@
-import { Clock, Copy, Eye, EyeOff, Plus, RefreshCw, RotateCcw, Search, Trash2, Undo2 } from "lucide-react";
+import { Clock, Copy, Eye, EyeOff, Plus, RefreshCw, RotateCcw, Search, Trash2, Undo2, X } from "lucide-react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { type Change, type Environment, type Found, keysApi as api, type KeyView, type Row, type Server, TYPES, type Version } from "./api";
+import { type Change, type Environment, type Found, type KeyFilter, keysApi as api, type KeyView, type Row, type Server, TYPES, type Version } from "./api";
 import { kindIndex, kindLabel } from "./colours";
 import { compare, type Draft, invert, type Note, parseSpan, pathLabel, problem, same, span, toChanges } from "./edits";
 import { bytes, count } from "./format";
+import { groupLabel } from "./groups";
 import { ACCENT_BUTTON, BUTTON, Confirm, DANGER_BUTTON, FIELD, ICON_BUTTON, type Message, ReadOnly, ROW } from "./parts";
 
 const kindColour = (kind: string) => `var(--color-kind-${TYPES[kindIndex(kind)]})`;
@@ -19,6 +20,9 @@ interface Props {
   onReadOnly: (on: boolean) => void;
   search: string;
   onSearch: (text: string) => void;
+  /** Keeps only the keys of one group, as picked on the map. */
+  filter: KeyFilter | null;
+  onFilter: (filter: KeyFilter | null) => void;
   open: string | null;
   onOpen: (key: string) => void;
   say: (m: Message) => void;
@@ -28,7 +32,7 @@ interface Props {
 
 type Asking = { what: "write"; changes: Change[] } | { what: "delete" } | { what: "expiry" } | { what: "restore"; version: Version } | { what: "clear" } | null;
 
-export function Keys({ server, env, readOnly, onReadOnly, search, onSearch, open, onOpen, say, inMemory }: Props) {
+export function Keys({ server, env, readOnly, onReadOnly, search, onSearch, filter, onFilter, open, onOpen, say, inMemory }: Props) {
   const fail = useCallback((text: string) => (e: unknown) => say({ kind: "error", text, reason: String(e) }), [say]);
 
   // The list
@@ -41,7 +45,7 @@ export function Keys({ server, env, readOnly, onReadOnly, search, onSearch, open
       const mine = ++newest.current;
       setSearching(true);
       api
-        .find(server.id, search.trim(), from)
+        .find(server.id, search.trim(), from, filter)
         .then((f) => {
           if (mine !== newest.current) return;
           setFound((old) => {
@@ -54,7 +58,7 @@ export function Keys({ server, env, readOnly, onReadOnly, search, onSearch, open
         .catch((e) => mine === newest.current && fail("Couldn’t search keys")(e))
         .finally(() => mine === newest.current && setSearching(false));
     },
-    [server.id, search, fail],
+    [server.id, search, filter, fail],
   );
   useEffect(() => {
     const t = setTimeout(() => find(null), 200);
@@ -72,6 +76,11 @@ export function Keys({ server, env, readOnly, onReadOnly, search, onSearch, open
           <Search size={16} className="absolute left-[7px] text-fg-tertiary" />
           <input aria-label="Search keys" value={search} onChange={(e) => onSearch(e.target.value)} placeholder="Part of a name, or cache:*" spellCheck={false} className={`${FIELD} h-8 w-full pl-7.5!`} />
         </label>
+        {filter && (
+          <button title="Show keys of every kind" onClick={() => onFilter(null)} className="mx-2.5 mb-2 flex h-7 items-center gap-1.5 self-start rounded-md border border-line bg-elevated px-2 text-[11px] text-fg hover:bg-elevated-hover">
+            Only: {groupLabel(filter)} <X size={12} />
+          </button>
+        )}
         <div className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-auto px-2.5 pb-2.5">
           {found?.keys.map((k) => (
             <button key={k.key} aria-current={k.key === open} onClick={() => onOpen(k.key)} className={`${ROW} h-7 ${k.key === open ? "bg-accent text-on-accent" : "hover:bg-toolbar-hover"}`}>
@@ -80,7 +89,7 @@ export function Keys({ server, env, readOnly, onReadOnly, search, onSearch, open
               {drafts[k.key] && <span role="img" aria-label="Unsaved edits" className="size-1.5 shrink-0 rounded-full bg-warning-text" />}
             </button>
           ))}
-          {found && !found.keys.length && !searching && <p className="p-2.5">{found.next ? "No match yet. This database is big, so keep looking." : search ? "No keys match" : "This database has no keys"}</p>}
+          {found && !found.keys.length && !searching && <p className="p-2.5">{found.next ? "No match yet. This database is big, so keep looking." : search || filter ? "No keys match" : "This database has no keys"}</p>}
           {found?.next && (
             <button className={`${BUTTON} mt-2`} disabled={searching} onClick={() => find(found.next)}>
               {searching ? "Looking…" : found.keys.length ? "Show more" : "Keep looking"}

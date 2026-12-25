@@ -3,7 +3,13 @@
 
 use std::io::Read;
 use std::path::{Component, Path, Prefix};
+use std::sync::{Arc, OnceLock};
 
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use url::Url;
 
 use crate::redis_keys::KeyError;
@@ -27,6 +33,63 @@ pub(crate) fn read(path: &str) -> Result<Vec<u8>, String> {
         return Err(format!("{path} is too big to be a certificate."));
     }
     Ok(text)
+}
+
+/// TLS for a client. With `verify`, the server has to show a certificate for its
+/// name, from an authority this computer trusts or from the file `root`.
+///
+/// This is the check libpq makes, not the operating system's. macOS refuses a
+/// server certificate without an extended key usage even from an authority the
+/// user named, and Amazon RDS gives out exactly those.
+pub(crate) fn client(verify: bool, root: Option<&str>) -> Result<ClientConfig, String> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let builder = ClientConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions().map_err(|e| e.to_string())?;
+    if !verify {
+        return Ok(builder.dangerous().with_custom_certificate_verifier(Arc::new(AnyCertificate(provider))).with_no_client_auth());
+    }
+    let mut roots = RootCertStore::empty();
+    roots.add_parsable_certificates(this_computers().iter().cloned());
+    if let Some(path) = root {
+        let unreadable = |e: &dyn std::fmt::Display| format!("{path} holds no certificate that can be read: {e}");
+        let certs = CertificateDer::pem_slice_iter(&read(path)?).collect::<Result<Vec<_>, _>>().map_err(|e| unreadable(&e))?;
+        if certs.is_empty() {
+            return Err(unreadable(&"there is no BEGIN CERTIFICATE in it"));
+        }
+        for c in certs {
+            roots.add(c).map_err(|e| unreadable(&e))?;
+        }
+    }
+    Ok(builder.with_root_certificates(roots).with_no_client_auth())
+}
+
+/// The authorities this computer trusts. Reading them takes a while on some
+/// systems, and they don't change while it runs.
+fn this_computers() -> &'static [CertificateDer<'static>] {
+    static ROOTS: OnceLock<Vec<CertificateDer<'static>>> = OnceLock::new();
+    ROOTS.get_or_init(|| rustls_native_certs::load_native_certs().certs)
+}
+
+/// Takes any certificate, for `sslmode=require` and the like. The handshake is
+/// still checked, so the connection is encrypted to whoever answered.
+#[derive(Debug)]
+struct AnyCertificate(Arc<CryptoProvider>);
+
+impl ServerCertVerifier for AnyCertificate {
+    fn verify_server_cert(&self, _: &CertificateDer<'_>, _: &[CertificateDer<'_>], _: &ServerName<'_>, _: &[u8], _: UnixTime) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+    }
+
+    fn verify_tls13_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
 }
 
 /// Windows signs in to whichever server a path like `\\server\share` names, so a

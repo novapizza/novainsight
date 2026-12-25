@@ -108,7 +108,7 @@ export function Doctor({ server, env, readOnly, onReadOnly, hidden, onBrowse, sa
       ) : (
         <div className="flex min-h-0 flex-1">
           <section aria-label="Findings" className="flex min-w-0 flex-1 flex-col gap-2 overflow-auto px-4 py-5">
-            <h2 className="text-[21px] leading-7 font-extrabold text-fg">{free > 0 ? `${bytes(free)} sits unused` : findings.length ? `${findings.length} ${findings.length === 1 ? "thing" : "things"} to look at` : "Redis looks healthy"}</h2>
+            <h2 className="text-[21px] leading-7 font-extrabold text-fg">{free > 0 ? `${bytes(free)} sits unused` : findings.length ? `${findings.length} ${findings.length === 1 ? "thing" : "things"} to look at` : `${checkup.server} looks healthy`}</h2>
             <p className="mb-2">{findings.length ? `${findings.length} ${findings.length === 1 ? "finding" : "findings"}. Nothing changes until you press a button.` : "Nothing stood out in this check."}</p>
             {free > 0 && (
               <div className="mb-3 shrink-0">
@@ -157,7 +157,7 @@ export function Doctor({ server, env, readOnly, onReadOnly, hidden, onBrowse, sa
       {asking?.what === "expire" && (
         <Confirm title={production ? "Set expiry in production?" : "Set expiry on these keys?"} action={`Set ${asking.days} day expiry`} onCancel={() => setAsking(null)} onConfirm={() => void expire(asking.finding, asking.days)}>
           <p className="font-normal">
-            Redis will delete {staleOnly(asking.finding) ? <>the keys under <Name>{pathText(asking.finding.path)}</Name> that haven’t been used for 30 days</> : <>every key under <Name>{pathText(asking.finding.path)}</Name> that has no expiry, used or not</>}. They start to go {asking.days === "1" ? "in 1 day" : `in ${asking.days} days`}.
+            {checkup?.server ?? "Redis"} will delete {staleOnly(asking.finding) ? <>the keys under <Name>{pathText(asking.finding.path)}</Name> that haven’t been used for 30 days</> : <>every key under <Name>{pathText(asking.finding.path)}</Name> that has no expiry, used or not</>}. They start to go {asking.days === "1" ? "in 1 day" : `in ${asking.days} days`}.
           </p>
           <p className="font-normal">Until then you can undo it here. Afterwards they’re gone: History doesn’t keep copies of them.</p>
         </Confirm>

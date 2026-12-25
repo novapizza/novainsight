@@ -28,7 +28,7 @@ async fn redis() {
     refused(scan(base, LIMIT, &AtomicBool::new(false), |_| {}).await);
     for url in [format!("{base}#insecure"), format!("{base}?sslrootcert={}", file("ca.crt")), format!("rediss://localhost:16380/0?sslrootcert={}", file("ca.crt"))] {
         let s = Server::open(&url, true).await.unwrap_or_else(|e| panic!("{url}: {e}"));
-        s.find("", None).await.unwrap();
+        s.find("", None, None).await.unwrap();
         scan(&url, LIMIT, &AtomicBool::new(false), |_| {}).await.unwrap();
     }
     assert!(Server::open("redis://127.0.0.1:16380/0", true).await.is_err(), "this port only takes TLS");

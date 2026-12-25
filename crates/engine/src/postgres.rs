@@ -16,14 +16,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use futures_util::{StreamExt, future, pin_mut};
-use native_tls::TlsConnector;
-use postgres_native_tls::MakeTlsConnector;
 use tokio::sync::Mutex;
 use tokio::task::AbortHandle;
 use tokio_postgres::config::{Host, SslMode};
 use tokio_postgres::error::ErrorPosition;
 use tokio_postgres::types::{Format, IsNull, ToSql, Type, to_sql_checked};
 use tokio_postgres::{AsyncMessage, CancelToken, Client, Config, SimpleQueryMessage};
+use tokio_postgres_rustls::MakeRustlsConnect;
 use url::Url;
 
 use crate::address::Way;
@@ -70,7 +69,7 @@ type Notices = Arc<std::sync::Mutex<Vec<String>>>;
 
 pub struct Postgres {
     config: Config,
-    tls: MakeTlsConnector,
+    tls: MakeRustlsConnect,
     /// Host, port and database.
     pub name: String,
     /// Writes need a yes from the user.
@@ -159,7 +158,7 @@ fn name_of(c: &Config) -> String {
     format!("{host}:{}/{db}", c.get_ports().first().copied().unwrap_or(5432))
 }
 
-async fn connect(config: &Config, tls: &MakeTlsConnector, notices: Notices) -> Result<(Client, AbortHandle)> {
+async fn connect(config: &Config, tls: &MakeRustlsConnect, notices: Notices) -> Result<(Client, AbortHandle)> {
     let (client, mut connection) = tokio::time::timeout(CONNECT_TIMEOUT * 2, config.connect(tls.clone()))
         .await
         .map_err(|_| SqlError::new(Trouble::Failed, "The server didn’t answer in time."))??;
@@ -218,19 +217,14 @@ impl Postgres {
     pub async fn open(address: &str, production: bool, read_only: bool) -> Result<Self> {
         let failed = |e: String| SqlError::new(Trouble::Failed, e);
         let (config, Tls { verify, root }) = config(address).map_err(|e| failed(format!("This address can’t be used: {e}.")))?;
-        let mut tls = TlsConnector::builder();
-        tls.danger_accept_invalid_certs(!verify).danger_accept_invalid_hostnames(!verify);
-        if let Some(path) = root {
-            for c in native_tls::Certificate::stack_from_pem(&crate::tls::read(&path).map_err(failed)?).map_err(|e| failed(format!("{path} holds no certificate that can be read: {e}")))? {
-                tls.add_root_certificate(c);
-            }
-        }
-        let tls = tls.build().map_err(|e| failed(e.to_string()))?;
-        let tls = MakeTlsConnector::new(tls);
+        let tls = MakeRustlsConnect::new(crate::tls::client(verify, root.as_deref()).map_err(failed)?);
         let notices = Notices::default();
         let (client, task) = connect(&config, &tls, notices.clone()).await.map_err(|mut e| {
-            if verify && e.code.is_empty() {
-                e.help = Some("If this server has no certificate your computer trusts, add ?sslrootcert= and the path of its CA certificate to the address. Or add ?sslmode=require: the connection is then encrypted, but nobody checks that it’s the right server.".into());
+            if verify && e.message.starts_with("error performing TLS handshake") {
+                e.help = Some(match &root {
+                    None => "If this server has no certificate your computer trusts, add ?sslrootcert= and the path of its CA certificate to the address. Or add ?sslmode=require: the connection is then encrypted, but nobody checks that it’s the right server.".into(),
+                    Some(path) => format!("The server’s certificate has to come from an authority in {path} or one your computer trusts, and name the host in the address."),
+                });
             }
             e
         })?;

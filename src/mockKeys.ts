@@ -1,4 +1,4 @@
-import type { Change, KeysApi, KeyView, Row, Version } from "./api";
+import { type Change, type KeysApi, type KeyView, type Row, TYPES, type Version } from "./api";
 
 const rows = (o: Record<string, string>): Row[] => Object.entries(o).map(([id, value]) => ({ id, value, locked: null }));
 const key = (key: string, kind: string, r: Record<string, string>, ttl: number | null = null): KeyView => ({ key, kind, ttl, bytes: 400, length: Object.keys(r).length, truncated: false, big: false, rows: rows(r), stream: null });
@@ -65,9 +65,11 @@ export function mockKeys(): KeysApi {
     async setReadOnly(id, on) {
       readOnly.set(id, on);
     },
-    async find(_, text) {
+    async find(_, text, _from, filter) {
       const pattern = new RegExp(text.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, "."), "i");
-      return { keys: [...keys.values()].filter((k) => pattern.test(k.key)).map((k) => ({ key: k.key, kind: k.kind })), next: null };
+      // Made-up keys have a type to go by, nothing else.
+      const kept = (k: KeyView) => filter?.mode !== "types" || TYPES.indexOf(k.kind as (typeof TYPES)[number]) === filter.index;
+      return { keys: [...keys.values()].filter((k) => pattern.test(k.key) && kept(k)).map((k) => ({ key: k.key, kind: k.kind })), next: null };
     },
     async read(_, k) {
       return keys.get(k) ?? null;
