@@ -51,7 +51,7 @@ impl From<Error> for SqlError {
 }
 
 /// Where an address leads, and how to sign in there.
-#[derive(Debug, PartialEq)]
+#[derive(PartialEq)]
 pub(crate) struct Target {
     /// As the driver wants it.
     source: String,
@@ -64,6 +64,25 @@ pub(crate) struct Target {
     trust: bool,
     /// A file with the one certificate to accept.
     certificate: Option<String>,
+}
+
+/// Without the password, so it can't end up in a log.
+impl std::fmt::Debug for Target {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Taken apart, so a new field can't be forgotten here.
+        let Self { source, host, port, user, password, database, encryption, trust, certificate } = self;
+        f.debug_struct("Target")
+            .field("source", source)
+            .field("host", host)
+            .field("port", port)
+            .field("user", user)
+            .field("password", &crate::address::hidden(password))
+            .field("database", database)
+            .field("encryption", encryption)
+            .field("trust", trust)
+            .field("certificate", certificate)
+            .finish()
+    }
 }
 
 impl Target {
@@ -94,7 +113,8 @@ pub(crate) fn target(address: &str) -> std::result::Result<Target, String> {
             ("trustservercertificate", "false" | "no") => trust = false,
             ("servercertificate", _) if !v.is_empty() => certificate = Some(v.to_owned()),
             ("instance", _) if !v.is_empty() => instance = Some(v.to_owned()),
-            (k, v) => return Err(format!("{k}={v} isn’t known")),
+            // Not its value, which could be a password.
+            (k, _) => return Err(format!("the setting {k} isn’t known, or its value isn’t")),
         }
     }
     if host.contains([',', '\\', ';']) || instance.as_ref().is_some_and(|i| i.contains([',', '\\', ';'])) {
@@ -865,6 +885,14 @@ mod tests {
         assert_eq!((t.source.as_str(), t.user), ("tcp:localhost\\SQLEXPRESS", None));
         assert!(!target("sqlserver://db.example/x").unwrap().trust);
         assert!(target("sqlserver:///x").is_err() && target("sqlserver://h/x?wat=1").is_err());
+    }
+
+    #[test]
+    fn passwords_stay_out_of_errors_and_debug_output() {
+        let e = target("sqlserver://h/x?pwd=s3cret").unwrap_err();
+        assert!(e.contains("pwd") && !e.contains("s3cret"), "{e}");
+        let shown = format!("{:?}", target("sqlserver://sa:s3cret@h/x").unwrap());
+        assert!(shown.contains("<hidden>") && !shown.contains("s3cret"), "{shown}");
     }
 
     #[test]

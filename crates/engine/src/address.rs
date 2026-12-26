@@ -8,10 +8,22 @@ use url::Url;
 use crate::redis_keys::KeyError;
 
 /// An address that's safe to show and store, and the password that was in it.
-#[derive(Debug, PartialEq)]
+#[derive(PartialEq)]
 pub struct Address {
     pub url: String,
     pub password: Option<String>,
+}
+
+/// Without the password, so it can't end up in a log.
+impl std::fmt::Debug for Address {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Address").field("url", &self.url).field("password", &hidden(&self.password)).finish()
+    }
+}
+
+/// What `Debug` shows for a password: only whether there is one.
+pub(crate) fn hidden(password: &Option<String>) -> Option<&'static str> {
+    password.as_ref().map(|_| "<hidden>")
 }
 
 /// Which server an address is for.
@@ -41,11 +53,13 @@ pub fn split(text: &str) -> Result<Address, KeyError> {
         url.set_password(None).map_err(|()| KeyError::Address)?;
     }
     // It can also be a parameter, as in addresses of Unix sockets.
+    // Redis calls it `pass`, but `password` is easily typed instead.
     let name = parameter(url.as_str());
     let query: Vec<(String, String)> = url.query_pairs().into_owned().collect();
-    if let Some((_, pass)) = query.iter().find(|(k, _)| k == name) {
+    let named = |name: &str| query.iter().find(|(k, _)| k == name);
+    if let Some((_, pass)) = named(name).or_else(|| named("password")) {
         password.get_or_insert_with(|| pass.clone());
-        let rest: Vec<_> = query.iter().filter(|(k, _)| k != name).collect();
+        let rest: Vec<_> = query.iter().filter(|(k, _)| k != name && k != "password").collect();
         url.set_query(None);
         if !rest.is_empty() {
             url.query_pairs_mut().extend_pairs(rest);
@@ -176,6 +190,25 @@ mod tests {
             assert_eq!(info.redis_settings().password(), Some(password), "what Redis is sent");
             assert_eq!(info.redis_settings().db(), 2);
         }
+    }
+
+    #[test]
+    fn redis_passwords_come_out_of_either_parameter() {
+        for (text, url, password) in [
+            ("redis://h:1/0?password=s3cret", "redis://h:1/0", "s3cret"),
+            ("redis://h:1/0?pass=s3cret", "redis://h:1/0", "s3cret"),
+            ("redis://h:1/0?password=other&protocol=3&pass=s3cret", "redis://h:1/0?protocol=3", "s3cret"),
+            ("redis://:s3cret@h:1/0?password=other", "redis://h:1/0", "s3cret"),
+        ] {
+            let a = split(text).unwrap();
+            assert_eq!((a.url.as_str(), a.password.as_deref()), (url, Some(password)), "{text}");
+        }
+    }
+
+    #[test]
+    fn debug_output_hides_the_password() {
+        let shown = format!("{:?}", split("redis://ada:s3cret@h:1/0").unwrap());
+        assert!(!shown.contains("s3cret") && shown.contains("<hidden>"), "{shown}");
     }
 
     #[test]
