@@ -36,7 +36,8 @@ pub struct Saved {
     pub has_password: bool,
 }
 
-#[derive(Debug, Deserialize)]
+/// Not `Debug`: it holds a password.
+#[derive(Deserialize)]
 pub struct Entry {
     /// None for a new connection.
     id: Option<String>,
