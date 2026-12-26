@@ -12,14 +12,17 @@ You need Rust and Node. The first Rust build takes a few minutes.
 npm install
 npm run dev        # the interface in a browser at localhost:1430, with made-up data. No Rust, no servers
 npm run app        # the real desktop app
+npm start          # the app with the test servers below, filled with data
+npm stop           # close the app and stop the servers
 ```
 
 ## Test servers
 
-Docker runs them. On Windows that is Docker inside WSL (`NOVA_WSL_DISTRO`, default `Ubuntu`), so Docker Desktop isn't needed.
+Docker runs them. On Windows that is Docker inside WSL (`NOVA_WSL_DISTRO`, default `Ubuntu`), so Docker Desktop isn't needed. On a Mac, have Docker Desktop or OrbStack running. SQL Server only comes for Intel, so on Apple chips it runs emulated and starts slower.
 
 ```bash
 npm run db:up        # start them and wait until they answer
+npm run db:fill      # add only the sample data that is missing, the 5 million Redis keys too
 npm run db:seed      # fill them with a sample shop, from scratch
 npm run db:seed-big  # 5 million Redis keys, for speed work. Needs about 2 GB of memory
 npm run db:status
