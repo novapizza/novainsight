@@ -28,6 +28,8 @@ services:
     healthcheck: { test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "nova", "-d", "shop"], interval: 2s, retries: 30 }
   mssql:
     image: mcr.microsoft.com/mssql/server:2022-latest
+    # There is no other. Macs with an Apple chip emulate it.
+    platform: linux/amd64
     command: ["bash", "-c", "/opt/mssql/bin/mssql-conf set network.tlscert /tls/server.crt && /opt/mssql/bin/mssql-conf set network.tlskey /tls/server.key && exec /opt/mssql/bin/sqlservr"]
     environment: { ACCEPT_EULA: "Y", MSSQL_PID: Developer, MSSQL_SA_PASSWORD: "Nova-dev-2026", MSSQL_MEMORY_LIMIT_MB: "2048" }
     ports: ["127.0.0.1:11433:1433"]

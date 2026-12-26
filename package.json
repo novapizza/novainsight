@@ -5,6 +5,8 @@
   "license": "MIT",
   "type": "module",
   "scripts": {
+    "start": "node scripts/db.mjs start",
+    "stop": "node scripts/db.mjs stop",
     "dev": "vite",
     "build": "tsc && vite build",
     "tauri": "tauri",
@@ -18,6 +20,7 @@
     "installer:linux": "node scripts/linux.mjs build",
     "installer:linux:smoke": "node scripts/linux.mjs smoke",
     "db:up": "node scripts/db.mjs up",
+    "db:fill": "node scripts/db.mjs fill",
     "db:seed": "node scripts/db.mjs seed",
     "db:seed-big": "node scripts/db.mjs seed-big",
     "db:status": "node scripts/db.mjs status",
