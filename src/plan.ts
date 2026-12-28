@@ -18,6 +18,8 @@ export interface PlanStep {
   /** What the name leaves out: `Left join`, `Key lookup`, `SubPlan 1`. */
   detail?: string;
   kind: Kind;
+  /** What such a step does, in a sentence. */
+  about?: string;
   /** The table or index it reads. */
   on?: string;
   /** Rows it gives each time it runs, as the server expects. */
@@ -127,7 +129,50 @@ function postgresKind(type: string, p: Json): Kind {
   return /^(Aggregate|Group|WindowAgg|Unique)$/.test(type) ? "group" : "other";
 }
 
-const POSTGRES_CODE: [string, string][] = [["Index Cond", "Index condition"], ["Recheck Cond", "Recheck condition"], ["Filter", "Filter"], ["Hash Cond", "Hash condition"], ["Merge Cond", "Merge condition"], ["Join Filter", "Join filter"], ["Sort Key", "Sort key"], ["Group Key", "Group key"], ["Output", "Output"]];
+const POSTGRES_ABOUT: Record<string, string> = {
+  "Seq Scan": "Reads every row of the table.",
+  "Index Scan": "Finds rows through an index, then fetches them from the table.",
+  "Index Only Scan": "Answers from the index alone, without going to the table.",
+  "Bitmap Index Scan": "Notes which pages of the table hold rows that match.",
+  "Bitmap Heap Scan": "Reads the pages a bitmap index scan noted.",
+  BitmapAnd: "Keeps the pages that all its inputs noted.",
+  BitmapOr: "Keeps the pages that any of its inputs noted.",
+  "Tid Scan": "Fetches rows by their place in the table.",
+  "Nested Loop": "For each row of the outer input, runs the inner one.",
+  "Hash Join": "Looks each row of the outer input up in a hash table of the inner one.",
+  Hash: "Builds the hash table for a hash join.",
+  "Merge Join": "Walks two inputs that are sorted the same way side by side.",
+  Sort: "Puts the rows in order.",
+  "Incremental Sort": "Sorts rows that already come partly in order.",
+  Group: "Groups rows that already come in order.",
+  Unique: "Drops repeated rows that come next to each other.",
+  Limit: "Passes on only the first rows.",
+  Materialize: "Keeps its input’s rows to read them again.",
+  Memoize: "Remembers the inner side’s rows for values it has seen before.",
+  Gather: "Brings the rows of the workers together.",
+  "Gather Merge": "Brings the rows of the workers together and keeps their order.",
+  Append: "Gives the rows of its inputs one after the other.",
+  "Merge Append": "Gives the rows of its sorted inputs as one sorted stream.",
+  Result: "Works values out without reading a table.",
+  "CTE Scan": "Reads the rows of a with query.",
+  "Subquery Scan": "Reads the rows of a subquery.",
+  "Function Scan": "Reads the rows a function gives.",
+  "Values Scan": "Makes rows from a list of values.",
+  WindowAgg: "Works out window functions.",
+  SetOp: "Works out an intersect or except.",
+  LockRows: "Locks the rows it passes on.",
+  ModifyTable: "Writes the change to the table.",
+};
+
+function postgresAbout(type: string, p: Json): string | undefined {
+  if (type === "Aggregate") return { Hashed: "Groups rows with a hash table.", Sorted: "Groups rows that already come in order.", Mixed: "Groups rows in several ways at once." }[text(p.Strategy)] ?? "Works one row out of all its input.";
+  return POSTGRES_ABOUT[type];
+}
+
+/** One on each line: a list of columns reads better that way. */
+const lines = (v: unknown) => (Array.isArray(v) ? v.join("\n") : text(v));
+
+const POSTGRES_CODE: [string, string][] = [["Index Cond", "Index condition"], ["Recheck Cond", "Recheck condition"], ["Filter", "Filter"], ["Hash Cond", "Hash condition"], ["Merge Cond", "Merge condition"], ["Join Filter", "Join filter"], ["Sort Key", "Sort key"], ["Group Key", "Group key"], ["Cache Key", "Cache key"], ["Output", "Output"]];
 
 function postgres(input: string): PlanStatement[] {
   const parsed: unknown = JSON.parse(input);
@@ -136,8 +181,8 @@ function postgres(input: string): PlanStatement[] {
     if (!top || typeof top !== "object") return [];
     const flags: Flag[] = [];
     let n = 0;
-    /** `runs` is how often the server expects to run it. Returns the step, and the cost of it and all under it over all those runs. */
-    const build = (p: Json, runs: number): [PlanStep, number] => {
+    /** `runs` is how often the server expects to run it, `workers` whether it's under a gather, where several workers run it at once. Returns the step, and the cost of it and all under it over all those runs. */
+    const build = (p: Json, runs: number, workers: boolean): [PlanStep, number] => {
       const id = String(n++);
       const type = text(p["Node Type"]);
       const rows = num(p["Plan Rows"]);
@@ -149,7 +194,7 @@ function postgres(input: string): PlanStatement[] {
       const built = below.map((c) => {
         // The inner side of a nested loop runs once for each outer row, a subplan once for each row here unless it's kept in a hash table.
         const each = c["Parent Relationship"] === "SubPlan" ? (text(c["Subplan Name"]).startsWith("hashed") ? 1 : rows) : type === "Nested Loop" && c["Parent Relationship"] === "Inner" ? outer : 1;
-        return build(c, whole(each) * runs);
+        return build(c, whole(each) * runs, workers || /^Gather/.test(type));
       });
       const relation = text(p["Relation Name"]);
       const alias = text(p.Alias);
@@ -160,6 +205,7 @@ function postgres(input: string): PlanStatement[] {
         op: postgresName(p),
         detail: [join && join !== "Inner" ? `${join} join` : "", text(p["Subplan Name"])].filter(Boolean).join(", ") || undefined,
         kind: postgresKind(type, p),
+        about: postgresAbout(type, p),
         on: (relation ? (alias && alias !== relation ? `${relation} ${alias}` : relation) : text(p["Index Name"]) || text(p["CTE Name"]) || text(p["Function Name"])) || undefined,
         rows,
         actual,
@@ -172,15 +218,19 @@ function postgres(input: string): PlanStatement[] {
           ...pair("Cost, first row to last", `${short(num(p["Startup Cost"]))} to ${short(total)}`),
           ...pair("Index", relation ? text(p["Index Name"]) : ""),
           ...pair("Row width", p["Plan Width"] === undefined ? "" : `${num(p["Plan Width"])} bytes`),
+          ...pair("Direction", text(p["Scan Direction"])),
+          // Each row of the outer side meets at most one of the inner side, so the join can stop looking there.
+          ...pair("Inner side is unique", p["Inner Unique"] === undefined ? "" : p["Inner Unique"] === true ? "Yes" : "No"),
           ...pair("Time each run", p["Actual Total Time"] === undefined ? "" : `${short(num(p["Actual Total Time"]))} ms`),
           ...pair("Rows the filter removed", p["Rows Removed by Filter"] === undefined ? "" : count(num(p["Rows Removed by Filter"]))),
           ...pair("Sorted", sorted),
           ...pair("Hash batches", text(p["Hash Batches"])),
           ...pair("Heap fetches", text(p["Heap Fetches"])),
+          ...pair("Parallel", workers ? "Yes" : "No"),
           ...pair("Workers", p["Workers Planned"] === undefined ? "" : p["Workers Launched"] === undefined ? `${num(p["Workers Planned"])} planned` : `${num(p["Workers Launched"])} of ${num(p["Workers Planned"])} planned`),
           ...pair("Blocks read, from cache", p["Shared Read Blocks"] === undefined ? "" : `${count(num(p["Shared Read Blocks"]))}, ${count(num(p["Shared Hit Blocks"]))}`),
         ],
-        code: POSTGRES_CODE.flatMap(([key, caption]) => pair(caption, text(p[key]))),
+        code: [...pair("Object", relation && p.Schema !== undefined ? `${text(p.Schema)}.${relation}` : ""), ...POSTGRES_CODE.flatMap(([key, caption]) => pair(caption, key === "Output" ? lines(p[key]) : text(p[key])))],
         inputs: built.map(([s]) => s),
       };
 
@@ -199,7 +249,7 @@ function postgres(input: string): PlanStatement[] {
       if (type === "Nested Loop") flags.push(...manyLoops(step));
       return [step, total * runs];
     };
-    const [root, cost] = build(top as Json, 1);
+    const [root, cost] = build(top as Json, 1, false);
     return [finish(text(entry?.["Query Text"]), cost, root, flags)];
   });
 }
@@ -220,6 +270,47 @@ function sqlServerKind(op: string, logical: string, lookup: boolean): Kind {
   if (/^(Nested Loops|Merge Join|Adaptive Join)$/.test(op) || (op === "Hash Match" && /Join/.test(logical))) return "join";
   if (/Sort/.test(op)) return "sort";
   return /Aggregate/.test(op + logical) ? "group" : "other";
+}
+
+const SQL_SERVER_ABOUT: Record<string, string> = {
+  "Table Scan": "Reads every row of a table that has no clustered index.",
+  "Clustered Index Scan": "Reads every row of the table, in the order of its clustered index.",
+  "Clustered Index Seek": "Goes straight to the rows it needs in the table’s clustered index.",
+  "Index Scan": "Reads a whole index.",
+  "Index Seek": "Goes straight to the rows it needs in an index.",
+  "Columnstore Index Scan": "Reads the columns it needs from a columnstore index.",
+  "Key Lookup": "Fetches from the table the columns the index doesn’t have, one row at a time.",
+  "RID Lookup": "Fetches a row by its place in a table that has no clustered index.",
+  "Nested Loops": "For each row of the top input, looks for the rows that match in the bottom one.",
+  "Merge Join": "Walks two inputs that are sorted the same way side by side.",
+  "Adaptive Join": "Picks a hash join or nested loops once it sees how many rows come in.",
+  Sort: "Puts the rows in order.",
+  Top: "Passes on only the first rows.",
+  "Stream Aggregate": "Groups rows that already come in order.",
+  "Compute Scalar": "Works a value out for each row.",
+  Filter: "Keeps the rows that pass a condition.",
+  Concatenation: "Gives the rows of its inputs one after the other.",
+  "Constant Scan": "Makes rows from fixed values.",
+  "Table Spool": "Keeps rows in tempdb to read them again.",
+  "Index Spool": "Keeps rows in a temporary index to seek in them again.",
+  "Row Count Spool": "Counts its input’s rows once, to answer again without reading them.",
+  "Window Spool": "Keeps the rows each window function needs.",
+  Segment: "Marks where each group of rows starts.",
+  "Sequence Project": "Works out row numbers and ranks.",
+  "Window Aggregate": "Works out window functions over batches of rows.",
+  Bitmap: "Builds a filter that drops rows early that can’t match.",
+  "Table-valued function": "Reads the rows a function gives.",
+  Assert: "Checks a rule, such as a constraint, and stops the statement when a row breaks it.",
+  "Gather Streams": "Brings the rows of several threads together into one stream.",
+  "Distribute Streams": "Hands the rows of one stream out to several threads.",
+  "Repartition Streams": "Hands the rows of several threads out again among them.",
+};
+
+function sqlServerAbout(op: string, logical: string, lookup: boolean): string | undefined {
+  if (lookup) return SQL_SERVER_ABOUT["Key Lookup"];
+  if (op === "Hash Match") return /Aggregate/.test(logical) ? "Groups rows with a hash table." : "Builds a hash table from the top input and looks each row of the bottom one up in it.";
+  if (/ (Insert|Update|Delete|Merge)$/.test(op)) return "Writes the change to the table or index.";
+  return SQL_SERVER_ABOUT[op] ?? SQL_SERVER_ABOUT[logical];
 }
 
 function sqlServerStatement(statement: Xml, plan: Xml | undefined): PlanStatement {
@@ -257,6 +348,7 @@ function sqlServerStatement(statement: Xml, plan: Xml | undefined): PlanStatemen
       op: a.PhysicalOp || logical,
       detail: lookup ? "Key lookup" : logical && logical !== a.PhysicalOp ? logical : undefined,
       kind: sqlServerKind(a.PhysicalOp ?? "", logical, lookup),
+      about: sqlServerAbout(a.PhysicalOp ?? "", logical, lookup),
       on: object && [object.Table, object.Index].filter(Boolean).map(bare).join("."),
       rows,
       actual: ran.length ? ran.reduce((sum, e) => sum + num(e.attrs.ActualRows), 0) / Math.max(times, 1) : undefined,
@@ -269,15 +361,20 @@ function sqlServerStatement(statement: Xml, plan: Xml | undefined): PlanStatemen
         ...pair("Rows to read", read === undefined ? "" : count(num(read))),
         ...pair("Rows in the table", a.TableCardinality === undefined ? "" : count(num(a.TableCardinality))),
         ...pair("Row size", a.AvgRowSize === undefined ? "" : `${num(a.AvgRowSize)} bytes`),
+        ...pair("Rebinds", a.EstimateRebinds === undefined ? "" : short(num(a.EstimateRebinds))),
+        ...pair("Rewinds", a.EstimateRewinds === undefined ? "" : short(num(a.EstimateRewinds))),
         ...pair("In order", body?.attrs.Ordered === undefined ? "" : yes(body.attrs.Ordered) ? "Yes" : "No"),
-        ...pair("Parallel", yes(a.Parallel) ? "Yes" : ""),
-        ...pair("Mode", a.EstimatedExecutionMode === "Batch" ? "Batch" : ""),
+        ...pair("Storage", body?.attrs.Storage ?? object?.Storage ?? ""),
+        ...pair("Parallel", a.Parallel === undefined ? "" : yes(a.Parallel) ? "Yes" : "No"),
+        ...pair("Mode", a.EstimatedExecutionMode ?? ""),
+        // The server's own number for it, to find it in another tool.
+        ...pair("Step number", a.NodeId ?? ""),
       ],
       code: [
         ...pair("Object", object ? [object.Database, object.Schema, object.Table, object.Index].filter(Boolean).join(".") : ""),
         ...pair("Seek", seek),
         ...pair("Predicate", predicate),
-        ...pair("Output", relOp.children.find((c) => c.name === "OutputList")?.children.map((c) => [c.attrs.Table, c.attrs.Column].filter(Boolean).map(bare).join(".")).join(", ") ?? ""),
+        ...pair("Output", relOp.children.find((c) => c.name === "OutputList")?.children.map((c) => [c.attrs.Table, c.attrs.Column].filter(Boolean).map(bare).join(".")).join("\n") ?? ""),
       ],
       inputs: built.map(([s]) => s),
     };

@@ -40,6 +40,18 @@ test("reads a PostgreSQL plan as the server names its steps", () => {
   expect(loop.share).toBe(0);
   expect(lookup.code).toEqual([["Index condition", "(id = o.customer_id)"]]);
   expect(lookup.facts.slice(0, 3)).toEqual([["Cost, first row to last", "0.29 to 0.36"], ["Index", "customers_pkey"], ["Row width", "19 bytes"]]);
+  expect(lookup.about).toBe("Finds rows through an index, then fetches them from the table.");
+
+  // Asked as the app asks, the server also says which schema, which columns, and more of how.
+  const [verbose] = read("pg-verbose.json");
+  expect(tree(verbose)).toEqual(tree(s));
+  const [, join, gather, sort, scan, , seek] = steps(verbose);
+  expect(seek.code).toEqual([["Object", "public.customers"], ["Index condition", "(c.id = o.customer_id)"], ["Output", "c.name\nc.id"]]);
+  expect(seek.facts).toEqual([["Cost, first row to last", "0.29 to 0.36"], ["Index", "customers_pkey"], ["Row width", "19 bytes"], ["Direction", "Forward"], ["Parallel", "No"]]);
+  expect(join.facts).toContainEqual(["Inner side is unique", "Yes"]);
+  // What's under a gather runs in its workers, the gather itself doesn't.
+  expect([gather, sort, scan].map((x) => x.facts.find(([label]) => label === "Parallel")?.[1])).toEqual(["No", "Yes", "Yes"]);
+  expect(steps(verbose)[5].code[0]).toEqual(["Cache key", "o.customer_id"]);
 
   const [sub] = read("pg-sub.json");
   expect(tree(sub)).toEqual(["Index Scan on customers c", "  Aggregate (SubPlan 1)", "    Index Only Scan on orders o"]);
@@ -84,8 +96,11 @@ test("reads a SQL Server plan, each step with what is its own", () => {
   expect([s.sql, s.cost]).toEqual(["select * from dbo.orders where customer_id = 42", 0.0146724]);
   const [, seek, lookup] = steps(s);
   expect([seek.kind, lookup.kind, lookup.runs]).toEqual(["seek", "lookup", 4]);
-  expect(seek.code).toEqual([["Object", "[Billing].[dbo].[orders].[ix_orders_customer]"], ["Seek", "customer_id = (42)"], ["Output", "orders.id, orders.customer_id"]]);
+  expect(seek.code).toEqual([["Object", "[Billing].[dbo].[orders].[ix_orders_customer]"], ["Seek", "customer_id = (42)"], ["Output", "orders.id\norders.customer_id"]]);
   expect(seek.facts).toContainEqual(["Rows in the table", "212K"]);
+  expect(seek.about).toBe("Goes straight to the rows it needs in an index.");
+  expect(lookup.about).toBe("Fetches from the table the columns the index doesn’t have, one row at a time.");
+  expect(lookup.facts.slice(-7)).toEqual([["Rebinds", "3.41668"], ["Rewinds", "0"], ["In order", "Yes"], ["Storage", "RowStore"], ["Parallel", "No"], ["Mode", "Row"], ["Step number", "3"]]);
 
   const [join] = read("ms-join.xml");
   expect(tree(join).slice(0, 3)).toEqual(["Parallelism (Gather Streams)", "  Sort", "    Hash Match (Inner Join)"]);

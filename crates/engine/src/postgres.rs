@@ -543,13 +543,14 @@ impl Postgres {
 }
 
 /// What `explain` goes in front of the statement, and how long that is in characters.
-const EXPLAIN: &str = "explain (format json) ";
+const EXPLAIN: &str = "explain (verbose, format json) ";
 /// For a statement with `$1` in it, as `pg_stat_statements` keeps them. From PostgreSQL 16.
-const EXPLAIN_GENERIC: &str = "explain (generic_plan, format json) ";
+const EXPLAIN_GENERIC: &str = "explain (verbose, generic_plan, format json) ";
 
 impl Postgres {
-    /// How the server would run `sql`, as JSON. The statement isn't run: without
-    /// `analyze`, `explain` only plans. It's asked on the side connection, which
+    /// How the server would run `sql`, as JSON, with the columns each step gives
+    /// and the schema of each table. The statement isn't run: without `analyze`,
+    /// `explain` only plans. It's asked on the side connection, which
     /// is read only and doesn't see what the user's own session set or made.
     pub async fn plan(&self, sql: &str) -> Result<String> {
         let side = self.side().await?;

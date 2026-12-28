@@ -23,6 +23,8 @@ async fn postgres_plans_without_running() {
     let before = refunds(&db, "refunds").await;
     let plan = db.plan("select o.id, c.name from orders o join customers c on c.id = o.customer_id where o.status = 'refunded' order by o.total desc limit 20").await.unwrap();
     assert!(plan.starts_with('[') && plan.contains("\"Node Type\"") && plan.contains("\"Relation Name\": \"orders\""), "{plan}");
+    // Asked with all there is to say: the schema of each table and the columns each step gives.
+    assert!(plan.contains("\"Schema\": \"public\"") && plan.contains("\"Output\": [\"o.id\", \"c.name\""), "{plan}");
     // A write is planned too, and still not run. Nor is one hidden behind another statement.
     assert!(db.plan("delete from refunds").await.unwrap().contains("ModifyTable"));
     assert!(db.plan("select 1; delete from refunds").await.is_err());

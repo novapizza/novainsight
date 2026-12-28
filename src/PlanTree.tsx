@@ -1,5 +1,5 @@
 import { ArrowUpDown, Box, Copy, GitMerge, Key, type LucideIcon, Search, Sigma, Table, TriangleAlert } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { count } from "./format";
 import { ICON_BUTTON } from "./parts";
@@ -17,6 +17,8 @@ const HIGH = 88;
 const ACROSS = 56;
 const DOWN = 16;
 const EDGE = 16;
+/** A list in a step's details shows this many lines, and says how many it leaves out. */
+const LINES = 12;
 
 const short = (n: number) => n.toLocaleString("en-US", { maximumSignificantDigits: 6 });
 const part = (share: number) => `${(share * 100).toFixed(1)}%`;
@@ -66,29 +68,40 @@ function Flow({ card }: { card: Placed }) {
 /** All there is to know of a step, beside its card while the pointer or the focus is on it. */
 function Details({ step, at }: { step: PlanStep; at: DOMRect }) {
   const wide = 340;
-  const left = Math.max(8, Math.min(at.left + at.width / 2 - wide / 2, window.innerWidth - wide - 8));
-  // Above the card when that's where the room is.
-  const above = at.top > window.innerHeight - at.bottom;
-  const style = above ? { left, bottom: window.innerHeight - at.top + 8, maxHeight: at.top - 16 } : { left, top: at.bottom + 8, maxHeight: window.innerHeight - at.bottom - 16 };
-  const facts: [string, string][] = [["Own cost", `${short(step.cost)}, ${part(step.share)} of the plan`], ["Rows", rowsOf(step)], ...(step.runs > 1 ? [["Runs", `${count(step.runs)} times`] as [string, string]] : []), ...step.facts];
+  const box = useRef<HTMLDivElement>(null);
+  const [high, setHigh] = useState(0);
+  useLayoutEffect(() => setHigh(box.current?.offsetHeight ?? 0), [step]);
+  const [w, h] = [window.innerWidth, window.innerHeight];
+  // Next to the card when there's room, where it can be as high as the window. Else under or over it.
+  const beside = at.right + 8 + wide + 8 <= w ? at.right + 8 : at.left - 8 - wide >= 8 ? at.left - 8 - wide : null;
+  const left = Math.max(8, Math.min(at.left + at.width / 2 - wide / 2, w - wide - 8));
+  const style = beside !== null ? { left: beside, top: Math.max(8, Math.min(at.top, h - high - 8)), maxHeight: h - 16 } : at.top > h - at.bottom ? { left, bottom: h - at.top + 8, maxHeight: at.top - 16 } : { left, top: at.bottom + 8, maxHeight: h - at.bottom - 16 };
+  const facts: [string, string][] = [["Own cost", `${short(step.cost)}, ${part(step.share)} of the plan`], ["Rows", rowsOf(step)], ["Runs", step.runs === 1 ? "Once" : `${count(step.runs)} times`], ...step.facts];
   return createPortal(
-    <div role="tooltip" style={{ ...style, width: wide }} className="pointer-events-none fixed z-90 overflow-hidden rounded-lg border border-line bg-elevated p-2.5 text-[11px]">
+    <div ref={box} role="tooltip" style={{ ...style, width: wide }} className="pointer-events-none fixed z-90 overflow-hidden rounded-lg border border-line bg-elevated p-2.5 text-[11px]">
       <p className="font-semibold text-fg">{step.op}</p>
       {step.detail && <p>{step.detail}</p>}
+      {step.about && <p className="mt-1 font-normal leading-[16px]">{step.about}</p>}
       <dl className="mt-1.5 border-t border-line-subtle">
         {facts.map(([label, value]) => (
-          <div key={label} className="flex justify-between gap-3 border-b border-line-subtle py-1 last:border-0">
+          <div key={label} className="flex justify-between gap-3 border-b border-line-subtle py-0.5 last:border-0">
             <dt className="shrink-0">{label}</dt>
             <dd className="text-right break-all text-fg tabular-nums">{value}</dd>
           </div>
         ))}
       </dl>
-      {step.code.map(([caption, code]) => (
-        <div key={caption} className="mt-1.5 border-t border-line-subtle pt-1.5">
-          <p className="text-[10px]">{caption}</p>
-          <p className="line-clamp-4 font-mono break-all text-fg">{code}</p>
-        </div>
-      ))}
+      {step.code.map(([caption, code]) => {
+        const all = code.split("\n");
+        // Not for one line more: saying so takes a line too.
+        const lines = all.length > LINES + 1 ? all.slice(0, LINES) : all;
+        return (
+          <div key={caption} className="mt-1.5 border-t border-line-subtle pt-1.5">
+            <p className="text-[10px]">{caption}</p>
+            {all.length === 1 ? <p className="line-clamp-6 font-mono break-all text-fg">{code}</p> : lines.map((line, i) => <p key={i} className="truncate font-mono text-fg">{line}</p>)}
+            {lines.length < all.length && <p className="text-[10px]">and {count(all.length - lines.length)} more</p>}
+          </div>
+        );
+      })}
     </div>,
     document.body,
   );
