@@ -242,6 +242,60 @@ async fn fetch(client: &mut TdsClient, sql: String, values: &[String], timeout: 
     Ok(rows)
 }
 
+/// A connection that belongs to nobody else, for Doctor. It reads uncommitted
+/// data, waits two seconds for a lock at most and loses any deadlock, so it
+/// holds nobody up.
+pub(crate) struct Alone {
+    target: Target,
+    client: Option<TdsClient>,
+}
+
+/// Why `Alone` has no rows to give.
+pub(crate) enum Refusal {
+    /// The server's own error, by its number.
+    Server { number: String, message: String },
+    TookTooLong,
+    Lost(SqlError),
+}
+
+impl Alone {
+    pub(crate) async fn open(address: &str) -> Result<Self> {
+        let target = target(address).map_err(|e| SqlError::new(Trouble::Failed, format!("This address can’t be used: {e}.")))?;
+        let mut alone = Self { target, client: None };
+        alone.client().await?;
+        Ok(alone)
+    }
+
+    async fn client(&mut self) -> Result<&mut TdsClient> {
+        if self.client.as_ref().is_none_or(TdsClient::is_connection_dead) {
+            let mut c = connect(&self.target).await?;
+            fetch(&mut c, "set transaction isolation level read uncommitted; set lock_timeout 2000; set deadlock_priority low".into(), &[], None).await?;
+            self.client = Some(c);
+        }
+        Ok(self.client.as_mut().expect("just connected"))
+    }
+
+    /// Rows as text. The server stops it after `seconds`.
+    pub(crate) async fn ask(&mut self, sql: &str, seconds: u32) -> std::result::Result<Vec<Row>, Refusal> {
+        let r = match self.client().await {
+            Ok(client) => fetch(client, sql.into(), &[], Some(seconds)).await,
+            Err(e) => return Err(Refusal::Lost(e)),
+        };
+        match r {
+            Ok(rows) => Ok(rows),
+            Err(Error::SqlServerError { diagnostics }) if !diagnostics.errors.is_empty() => {
+                let first = &diagnostics.errors[0];
+                Err(Refusal::Server { number: first.number.to_string(), message: first.message.clone() })
+            }
+            Err(e) => {
+                // It may still be in the middle of something: the next question gets a new connection.
+                self.client = None;
+                Err(if matches!(e, Error::TimeoutError(_)) { Refusal::TookTooLong } else { Refusal::Lost(e.into()) })
+            }
+        }
+    }
+}
+
 struct Session {
     /// None once it had to be abandoned.
     client: Option<TdsClient>,

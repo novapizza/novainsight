@@ -2,7 +2,7 @@ import { ChevronLeft, Moon, Pencil, Plus, RefreshCw, Search, Settings as Gear, S
 import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import { type Connection, keysApi, type KeyNode, localServers, scanMap, type Server, type Snapshot } from "./api";
 import { dominant, LEGEND, type Mode, typeLabel } from "./colours";
-import { asConnection, connectionsApi, type Saved } from "./connections";
+import { asConnection, connectionsApi, ownConnection, type Saved } from "./connections";
 import { ConnectionDialog } from "./ConnectionDialog";
 import { Doctor } from "./Doctor";
 import { prefixPattern } from "./edits";
@@ -18,6 +18,7 @@ import { drafts, queriesApi, type SavedQuery } from "./queries";
 import { Query, type Wish } from "./Query";
 import { type Settings, settingsApi } from "./settings";
 import { SettingsDialog } from "./SettingsDialog";
+import { SqlDoctor } from "./SqlDoctor";
 
 const jumpKey = /mac/i.test(navigator.userAgent) ? "⌘K" : "Ctrl K";
 
@@ -107,7 +108,12 @@ export function App() {
   const [screen, setScreen] = useState<"map" | "keys" | "doctor">("map");
   /** The connection whose Doctor was opened. It stays, so its work goes on behind other screens. */
   const [examined, setExamined] = useState<number | null>(null);
+  /** The same for a SQL connection, which has Query in place of the map and the keys. */
+  const [sqlScreen, setSqlScreen] = useState<"query" | "doctor">("query");
+  const [examinedSql, setExaminedSql] = useState<string | null>(null);
   const [saved, setSaved] = useState<Connection[]>([]);
+  /** From the developer's own file, in builds made for development. */
+  const [own, setOwn] = useState<Connection[]>([]);
   /** The dialog: a connection to edit, or "new". */
   const [editing, setEditing] = useState<Saved | "new" | null>(null);
   const [inMemory, setInMemory] = useState(false);
@@ -128,6 +134,9 @@ export function App() {
   const [settings, setSettings] = useState<Settings | null>(null);
   const redis = current?.engine === "redis" ? current : null;
   const sql = current && current.engine !== "redis" ? current : null;
+  const sqlDoctor = sql !== null && sqlScreen === "doctor";
+  /** One Doctor for each time a connection is opened, like its Query screen. */
+  const sqlKey = sql ? `${sql.url} ${run}` : null;
   const closeMessage = useCallback(() => setMessage(null), []);
 
   useEffect(() => {
@@ -137,6 +146,7 @@ export function App() {
 
   useEffect(() => {
     connectionsApi.list().then((l) => setSaved(l.map(asConnection)), (e) => setMessage({ kind: "error", text: "Couldn’t read your connections", reason: String(e), stays: true }));
+    connectionsApi.own().then((l) => setOwn(l.map(ownConnection)), (e) => setMessage({ kind: "error", text: "Couldn’t read your own connections", reason: String(e), stays: true }));
     connectionsApi.history().then((h) => {
       setInMemory(h.inMemory);
       if (h.note) setMessage({ kind: "error", text: "Your saved data needs attention", reason: h.note, stays: true });
@@ -181,6 +191,9 @@ export function App() {
   useEffect(() => {
     if (screen === "doctor" && server) setExamined(server.id);
   }, [screen, server]);
+  useEffect(() => {
+    if (sqlDoctor) setExaminedSql(sqlKey);
+  }, [sqlDoctor, sqlKey]);
 
   useEffect(() => {
     const on = (e: KeyboardEvent) => {
@@ -221,14 +234,20 @@ export function App() {
     setRun((n) => n + 1);
     then?.();
   };
+  /** Something for the Query screen to open, which then has to be the one in front. */
+  const write = (wish: Omit<Wish, "n">) => {
+    setSqlScreen("query");
+    setWish({ n: Date.now(), ...wish });
+  };
   const openSettings = () => settingsApi.get().then(setSettings, (e) => setMessage({ kind: "error", text: "Couldn’t read the settings", reason: String(e) }));
   const go = (t: Target) => {
     setJumping(false);
     if (!("connection" in t)) return t.to === "add" ? setEditing("new") : t.to === "settings" ? void openSettings() : setLight(!light);
     const then = () => {
-      if (t.to === "table") setWish({ n: Date.now(), url: t.connection.url, table: t.table });
-      else if (t.to === "query") setWish({ n: Date.now(), url: t.connection.url, ...(t.saved ? { saved: t.saved } : { sql: t.sql }) });
+      if (t.to === "table") write({ url: t.connection.url, table: t.table });
+      else if (t.to === "query") write({ url: t.connection.url, ...(t.saved ? { saved: t.saved } : { sql: t.sql }) });
       else if (t.to === "key") browse(t.key, t.key);
+      else if (t.to === "doctor" && t.connection.engine !== "redis") setSqlScreen("doctor");
       else if (t.to !== "connection") setScreen(t.to);
     };
     // What's open already stays as it is.
@@ -265,14 +284,17 @@ export function App() {
   const picked = view && find(view, selected) ? selected : [];
   const node = view && find(view, picked);
   const legend = LEGEND[mode].map((l, index) => ({ ...l, index })).filter((l) => mode !== "types" || (shot?.root.types[l.index] ?? 0) > 0);
-  const servers = useMemo(() => [...saved, ...localServers], [saved]);
+  const servers = useMemo(() => [...saved, ...own, ...localServers], [saved, own]);
 
   return (
     <div className="flex h-full flex-col">
       <header className="flex h-[53px] shrink-0 items-center gap-2 border-b border-line bg-toolbar px-2.5">
         <Logo />
         <h1 className="mr-8 text-[21px] font-extrabold text-fg">NovaInsight</h1>
-        <nav aria-label="Screens" className="mr-auto">{!sql && <Segments label="Screen" hideLabel value={screen} onPick={setScreen} options={[["map", "Map"], ["keys", "Keys"], ["doctor", "Doctor"]]} />}</nav>
+        <nav aria-label="Screens" className="mr-auto">
+          {!sql && <Segments label="Screen" hideLabel value={screen} onPick={setScreen} options={[["map", "Map"], ["keys", "Keys"], ["doctor", "Doctor"]]} />}
+          {sql && <Segments label="Screen" hideLabel value={sqlScreen} onPick={setSqlScreen} options={[["query", "Query"], ["doctor", "Doctor"]]} />}
+        </nav>
         <button className={BUTTON} onClick={() => setJumping(true)}><Search size={16} /> Jump to a table, key or command <kbd className="rounded-md border border-line px-1.5 py-0.5 font-sans text-[10px]">{jumpKey}</kbd></button>
         <button className={ICON_BUTTON} aria-label="Settings" onClick={() => void openSettings()}><Gear size={16} /></button>
         <button className={ICON_BUTTON} aria-label={light ? "Switch to dark" : "Switch to light"} onClick={() => setLight(!light)}>
@@ -298,7 +320,7 @@ export function App() {
             </div>
           ))}
           <button className={`${BUTTON} mt-2`} onClick={() => setEditing("new")}><Plus size={16} /> Add connection</button>
-          {sql && <div ref={setSidebar} className="flex flex-col" />}
+          {sql && <div ref={setSidebar} hidden={sqlDoctor} className={sqlDoctor ? "" : "flex flex-col"} />}
           {!sql && screen === "map" && shot && <h2 className="px-2.5 pt-3.5 pb-1 font-semibold text-fg">Biggest prefixes</h2>}
           {!sql && screen === "map" && view?.children.slice(0, 20).map((g) => (
             <button key={g.name} onClick={() => zoomTo([g.name])} className={`${ROW} h-7 hover:bg-toolbar-hover`}>
@@ -307,7 +329,8 @@ export function App() {
             </button>
           ))}
         </nav>
-        {sql && <Query key={`${sql.url} ${run}`} connection={sql} wish={wish?.url === sql.url ? wish : null} sidebar={sidebar} onTransaction={setInTransaction} queries={queries} onQueries={readQueries} inMemory={inMemory} say={setMessage} />}
+        {sql && <Query key={sqlKey} connection={sql} hidden={sqlDoctor} wish={wish?.url === sql.url ? wish : null} sidebar={sidebar} onTransaction={setInTransaction} queries={queries} onQueries={readQueries} inMemory={inMemory} say={setMessage} />}
+        {sql && examinedSql === sqlKey && <SqlDoctor key={`doctor ${sqlKey}`} connection={sql} hidden={!sqlDoctor} onQuery={(text) => write({ url: sql.url, sql: text })} say={setMessage} />}
         {server && current && examined === server.id && <Doctor key={server.id} server={server} env={current.env} readOnly={readOnly} onReadOnly={lock} hidden={screen !== "doctor"} onBrowse={browse} say={setMessage} />}
         {!sql && (screen === "keys" || (screen === "doctor" && !server)) && (
           <main className="flex min-w-0 flex-1">

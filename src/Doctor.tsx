@@ -1,9 +1,10 @@
-import { CircleAlert, CircleCheck, Copy, RefreshCw, Undo2 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { CircleCheck, Undo2 } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
 import type { Environment, Server } from "./api";
 import { type Checkup, doctorApi as api, type Finding, type Fix, freeable, type Job, pathText, type Progress, staleOnly, words } from "./checkup";
+import { CheckBar, FindingDetail, FindingRow, Missing, useJob } from "./findings";
 import { bytes, count } from "./format";
-import { ACCENT_BUTTON, BUTTON, Confirm, ICON_BUTTON, type Message, ReadOnly, Segments } from "./parts";
+import { ACCENT_BUTTON, BUTTON, Confirm, type Message, ReadOnly, Segments } from "./parts";
 
 interface Props {
   server: Server;
@@ -27,25 +28,9 @@ export function Doctor({ server, env, readOnly, onReadOnly, hidden, onBrowse, sa
   const [error, setError] = useState("");
   const [picked, setPicked] = useState<string | null>(null);
   const [asking, setAsking] = useState<Asking>(null);
-  /** What's running now, in words, and how far it is. */
-  const [busy, setBusy] = useState<{ text: string; progress: Progress | null } | null>(null);
-  const job = useRef<Job<unknown> | null>(null);
+  const { busy, run, stop } = useJob();
   const [days, setDays] = useState<Days>("7");
   const production = env === "Production";
-
-  const run = useCallback(<T,>(text: string, start: (tell: (p: Progress) => void) => Job<T>) => {
-    job.current?.stop();
-    const mine = start((progress) => job.current === mine && setBusy({ text, progress }));
-    job.current = mine;
-    setBusy({ text, progress: null });
-    const over = () => {
-      if (job.current !== mine) return false;
-      job.current = null;
-      setBusy(null);
-      return true;
-    };
-    return { result: mine.result, over };
-  }, []);
 
   const check = useCallback(async () => {
     setError("");
@@ -59,13 +44,7 @@ export function Doctor({ server, env, readOnly, onReadOnly, hidden, onBrowse, sa
       if (over()) setError(String(e));
     }
   }, [run, server.id]);
-  useEffect(() => {
-    void check();
-    return () => {
-      job.current?.stop();
-      job.current = null;
-    };
-  }, [check]);
+  useEffect(() => void check(), [check]);
 
   const change = async <T,>(text: string, failed: string, start: (tell: (p: Progress) => void) => Job<T>, done: (r: T) => Message) => {
     setAsking(null);
@@ -85,23 +64,12 @@ export function Doctor({ server, env, readOnly, onReadOnly, hidden, onBrowse, sa
   const findings = checkup?.findings ?? [];
   const finding = findings.find((f) => idOf(f) === picked) ?? findings[0];
   const free = freeable(findings);
-  const share = busy?.progress ? busy.progress.done / Math.max(1, busy.progress.total) : 0;
 
   return (
     <main hidden={hidden} className={hidden ? "" : "flex min-w-0 flex-1 flex-col bg-content"}>
-      <div className="flex shrink-0 flex-wrap items-center gap-3 border-b border-line bg-toolbar p-2.5">
-        <button className={BUTTON} disabled={!!busy} onClick={() => void check()}><RefreshCw size={16} /> Check again</button>
-        {busy ? (
-          <>
-            <span role="status" className="tabular-nums">{busy.text}{busy.progress ? `, ${Math.round(share * 100)}%` : "…"}</span>
-            <button className={BUTTON} onClick={() => job.current?.stop()}>Stop</button>
-          </>
-        ) : (
-          checkup && <span>Checked at {new Date(checkup.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}, {checkup.measuredAll ? "every key" : "a sample of keys"}</span>
-        )}
+      <CheckBar busy={busy} checked={checkup && `Checked at ${new Date(checkup.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}, ${checkup.measuredAll ? "every key" : "a sample of keys"}`} onCheck={() => void check()} onStop={stop}>
         {production && <div className="ml-auto"><ReadOnly on={readOnly} onChange={onReadOnly} /></div>}
-      </div>
-      <div className="h-0.5 shrink-0 bg-fg-tertiary" style={{ width: `${share * 100}%` }} />
+      </CheckBar>
       {error && <p role="alert" className="m-4 max-w-lg shrink-0 rounded-lg border border-line bg-danger-subtle px-3 py-2 text-fg select-text">{error}</p>}
       {!checkup ? (
         <div className="flex flex-1 items-center justify-center p-6">{busy ? "Checking this database. Nothing is changed." : !error && "Press Check again to start"}</div>
@@ -119,19 +87,7 @@ export function Doctor({ server, env, readOnly, onReadOnly, hidden, onBrowse, sa
                 <div className="mt-1.5 flex justify-between text-[11px] tabular-nums"><span>In use: {bytes(Math.max(checkup.bytes - free, 0))}</span><span>Unused for 30 days: {bytes(free)}</span></div>
               </div>
             )}
-            {findings.map((f) => {
-              const w = words(f);
-              return (
-                <button key={idOf(f)} aria-pressed={f === finding} onClick={() => setPicked(idOf(f))} className={`flex min-h-13 w-full shrink-0 items-center gap-3 rounded-lg border bg-toolbar px-3 py-2 text-left hover:bg-toolbar-hover ${f === finding ? "border-accent" : "border-line"}`}>
-                  <CircleAlert size={16} className="shrink-0 text-warning-text" />
-                  <span className="min-w-0 flex-1">
-                    <span className="block text-[11px] font-semibold text-fg">{w.title}</span>
-                    <span className="block truncate font-mono text-[10px]">{w.target}</span>
-                  </span>
-                  <span className="shrink-0 text-[11px] tabular-nums">{w.cost}</span>
-                </button>
-              );
-            })}
+            {findings.map((f) => <FindingRow key={idOf(f)} words={words(f)} picked={f === finding} onPick={() => setPicked(idOf(f))} />)}
             {fixes.length > 0 && <h3 className="mt-3 font-semibold text-fg">Done, and can be undone</h3>}
             {fixes.map((f) => (
               <div key={f.id} className="flex min-h-13 shrink-0 items-center gap-3 rounded-lg border border-line bg-toolbar px-3 py-2">
@@ -143,12 +99,7 @@ export function Doctor({ server, env, readOnly, onReadOnly, hidden, onBrowse, sa
                 <button className={BUTTON} disabled={readOnly || !!busy} onClick={() => setAsking({ what: "undo", fix: f })}><Undo2 size={16} /> Undo</button>
               </div>
             ))}
-            {checkup.missing.length > 0 && (
-              <div className="mt-3 flex flex-col gap-1 text-[11px]">
-                <h3 className="font-semibold text-fg">What this check can’t tell</h3>
-                {checkup.missing.map((m) => <p key={m} className="font-normal">{m}</p>)}
-              </div>
-            )}
+            <Missing lines={checkup.missing} />
           </section>
           {finding && <Detail key={idOf(finding)} {...{ finding, days, setDays, readOnly, onBrowse, say }} busy={!!busy} canFix={checkup.canFix} onFix={(f) => setAsking({ what: "expire", finding: f, days })} />}
         </div>
@@ -186,34 +137,8 @@ interface DetailProps {
 }
 
 function Detail({ finding: f, days, setDays, readOnly, busy, canFix, onFix, onBrowse, say }: DetailProps) {
-  const w = words(f);
-  const copy = () => navigator.clipboard.writeText(w.commands).then(() => say({ kind: "done", text: "Commands copied" }), (e) => say({ kind: "error", text: "Couldn’t copy", reason: String(e) }));
   return (
-    <section aria-label="Finding" className="flex min-w-0 flex-[1.2] flex-col gap-4 overflow-auto border-l border-line bg-toolbar p-5">
-      <div>
-        <h2 className="text-sm font-semibold text-fg">{w.title}</h2>
-        <p className="mt-0.5 font-mono text-[11px] break-all select-text">{w.target}</p>
-        <p className="mt-2 max-w-[64ch] font-normal leading-[18px]">{w.why}</p>
-      </div>
-      {w.bars && (
-        <div>
-          <h3 className="font-semibold text-fg">{w.bars.title}</h3>
-          <div className="mt-2.5 flex flex-col gap-2 text-[11px] tabular-nums">
-            {w.bars.rows.map((b) => (
-              <div key={b.label} className="flex items-center gap-3">
-                <span className="w-36 shrink-0 truncate">{b.label}</span>
-                <span className="min-w-0 flex-1"><span className={`block h-[18px] min-w-0.5 rounded ${b.share === 1 ? "bg-scale-4" : "bg-scale-3"}`} style={{ width: `${b.share * 100}%` }} /></span>
-                <span className="w-16 shrink-0 text-right text-fg">{b.value}</span>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-      {w.advice && <div><h3 className="font-semibold text-fg">What to do</h3><p className="mt-1.5 max-w-[64ch] font-normal leading-[18px]">{w.advice}</p></div>}
-      <div>
-        <div className="flex items-center justify-between"><h3 className="font-semibold text-fg">{f.kind === "neverExpires" ? "What the fix runs" : f.kind === "slow" ? "The slowest calls" : "Commands"}</h3><button className={ICON_BUTTON} aria-label="Copy commands" onClick={() => void copy()}><Copy size={16} /></button></div>
-        <pre className="mt-2 overflow-auto rounded-lg border border-line bg-content p-3 font-mono text-[11px] leading-[18px] text-fg select-text">{w.commands}</pre>
-      </div>
+    <FindingDetail words={words(f)} commandsTitle={f.kind === "neverExpires" ? "What the fix runs" : f.kind === "slow" ? "The slowest calls" : "Commands"} say={say}>
       {f.kind === "neverExpires" && (
         <>
           <p className="max-w-[64ch] font-normal leading-[18px]">
@@ -229,6 +154,6 @@ function Detail({ finding: f, days, setDays, readOnly, busy, canFix, onFix, onBr
         </>
       )}
       {f.kind === "bigKey" && <button className={`${BUTTON} self-start`} onClick={() => onBrowse(f.key, f.key)}>Open key</button>}
-    </section>
+    </FindingDetail>
   );
 }

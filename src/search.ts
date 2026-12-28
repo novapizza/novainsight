@@ -44,7 +44,7 @@ export const keyItems = (c: Connection, page: Found): Item[] => page.keys.map((k
 export function commandItems(connections: Connection[]): Item[] {
   const each = connections.flatMap((c): Item[] => {
     const open: Item = { id: `o ${c.url}`, kind: "Command", name: `Open ${c.name}`, detail: `${ENGINES[c.engine]}, ${c.detail}`, about: c.env === "Production" ? "Production opens read only." : "Switch to this connection.", target: { to: "connection", connection: c } };
-    if (c.engine !== "redis") return [open];
+    if (c.engine !== "redis") return [{ id: `d ${c.url}`, kind: "Command", name: "Run a checkup", detail: c.name, about: "Look for indexes that do no work, long transactions and slow queries.", target: { to: "doctor", connection: c } }, open];
     return [
       { id: `m ${c.url}`, kind: "Command", name: "Show the memory map", detail: c.name, about: "See which prefixes use the memory.", target: { to: "map", connection: c } },
       { id: `d ${c.url}`, kind: "Command", name: "Run a checkup", detail: c.name, about: "Look for keys without expiry, slow commands and hot keys.", target: { to: "doctor", connection: c } },

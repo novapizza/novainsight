@@ -47,9 +47,55 @@ pub struct Entry {
     password: Option<String>,
 }
 
+/// A connection from a file of the developer's own, `dev/connections.local.json`.
+/// Only a build made for development reads it. The file isn't in Git and holds
+/// whole addresses, passwords included, so nothing has to be typed or kept in
+/// the keychain to get back to a server while working on the app.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Own {
+    name: String,
+    address: String,
+    /// Left out, it opens read only like any server that isn't yours to break.
+    #[serde(default = "production")]
+    env: Environment,
+}
+
+fn production() -> Environment {
+    Environment::Production
+}
+
+/// What the window gets to know of one: no password.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Listed {
+    /// What the engine opens: `own:` and the name.
+    pub url: String,
+    pub name: String,
+    pub address: String,
+    pub env: Environment,
+}
+
+/// The developer's own connections. A release build has none: it reads no
+/// file, and doesn't know where one would be.
+#[cfg(not(debug_assertions))]
+pub fn own() -> Result<Vec<Own>> {
+    Ok(Vec::new())
+}
+
+#[cfg(debug_assertions)]
+pub fn own() -> Result<Vec<Own>> {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../dev/connections.local.json");
+    match std::fs::read(path) {
+        Ok(text) => serde_json::from_slice(&text).map_err(|e| format!("dev/connections.local.json can’t be read: {e}")),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("dev/connections.local.json can’t be read: {e}")),
+    }
+}
+
 pub struct Book {
     store: Arc<Store>,
     in_memory: bool,
+    /// From the developer's file, or why it couldn't be read.
+    own: Result<Vec<Own>>,
     /// The plain file of earlier versions.
     old: PathBuf,
     vault: Box<dyn Vault>,
@@ -64,7 +110,23 @@ fn secret(id: &str) -> String {
 impl Book {
     /// `in_memory` says the store forgets everything when the app closes.
     pub fn new(store: Arc<Store>, in_memory: bool, old: PathBuf, vault: Box<dyn Vault>) -> Self {
-        Self { store, in_memory, old, vault, turn: Mutex::default() }
+        Self { store, in_memory, own: Ok(Vec::new()), old, vault, turn: Mutex::default() }
+    }
+
+    pub fn with_own(mut self, own: Result<Vec<Own>>) -> Self {
+        self.own = own;
+        self
+    }
+
+    /// The developer's own connections, without their passwords.
+    pub fn listed(&self) -> Result<Vec<Listed>> {
+        let own = self.own.as_ref().map_err(Clone::clone)?;
+        own.iter()
+            .map(|c| {
+                let address = split(&c.address).map_err(|e| format!("{} in dev/connections.local.json has an address that can’t be used: {e}", c.name))?;
+                Ok(Listed { url: format!("own:{}", c.name), name: c.name.clone(), address: address.url, env: c.env })
+            })
+            .collect()
     }
 
     fn read(&self, moved: &mut bool) -> Result<Vec<Saved>> {
@@ -176,8 +238,15 @@ impl Book {
     }
 
     /// The address to connect to, and whether it has to open read only.
-    /// `target` is an address, or `saved:` and the id of a saved connection.
+    /// `target` is an address, `saved:` and the id of a saved connection, or
+    /// `own:` and the name of one from the developer's file.
     pub fn resolve(&self, target: &str) -> Result<(String, bool)> {
+        if let Some(name) = target.strip_prefix("own:") {
+            let c = self.own.as_ref().map_err(Clone::clone)?.iter().find(|c| c.name == name).ok_or("This connection isn’t in dev/connections.local.json any more.")?;
+            // Through the same door as a saved one, so both are read alike.
+            let address = split(&c.address).map_err(|e| e.to_string())?;
+            return Ok((join(&address.url, address.password.as_deref()).map_err(|e| e.to_string())?, c.env == Environment::Production));
+        }
         let Some(id) = target.strip_prefix("saved:") else { return Ok((target.into(), false)) };
         let c = self.list()?.into_iter().find(|c| c.id == id).ok_or("This connection was deleted.")?;
         let password = if c.has_password {
@@ -199,6 +268,11 @@ fn new_id() -> String {
 #[tauri::command]
 pub async fn connections(book: State<'_, Book>) -> Result<Vec<Saved>> {
     book.list()
+}
+
+#[tauri::command]
+pub async fn own_connections(book: State<'_, Book>) -> Result<Vec<Listed>> {
+    book.listed()
 }
 
 /// None while the address isn't one yet.
@@ -252,6 +326,27 @@ mod tests {
 
     fn entry(id: Option<&str>, address: &str, password: Option<&str>) -> Entry {
         Entry { id: id.map(Into::into), name: String::new(), address: address.into(), env: Environment::Production, password: password.map(Into::into) }
+    }
+
+    #[test]
+    fn the_developers_own_file_never_shows_a_password() {
+        let dir = dir("own");
+        let own: Vec<Own> = serde_json::from_str(r#"[{"name": "dev cache", "address": "rediss://ada:s3cret@cache.example:6380/2", "env": "Staging"}, {"name": "dev orders", "address": "Server=db.example;Database=Billing;User Id=sa;Password=s3cret"}]"#).unwrap();
+        let b = on_disk(&dir, Fake::default()).with_own(Ok(own));
+        let listed = b.listed().unwrap();
+        assert_eq!(listed[0], Listed { url: "own:dev cache".into(), name: "dev cache".into(), address: "rediss://ada@cache.example:6380/2".into(), env: Environment::Staging });
+        assert!(!format!("{listed:?}").contains("s3cret"));
+        assert_eq!(b.resolve("own:dev cache").unwrap(), ("rediss://ada:s3cret@cache.example:6380/2".into(), false));
+        // Without an environment it's taken for production, which opens read only.
+        let (address, read_only) = b.resolve("own:dev orders").unwrap();
+        assert!(address.starts_with("sqlserver://") && address.contains("s3cret") && read_only, "{address}");
+        assert_eq!(listed[1].env, Environment::Production);
+        assert!(b.resolve("own:gone").unwrap_err().contains("any more"));
+        assert!(!readable(&dir, "s3cret"), "nothing of it is written anywhere");
+
+        let broken = on_disk(&dir, Fake::default()).with_own(Err("dev/connections.local.json can’t be read: no".into()));
+        assert!(broken.listed().unwrap_err().contains("can’t be read") && broken.resolve("own:dev cache").is_err());
+        assert!(on_disk(&dir, Fake::default()).listed().unwrap().is_empty());
     }
 
     #[test]
