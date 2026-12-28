@@ -63,6 +63,7 @@ fn main() {
             sql::sql_export,
             sql::sql_stop,
             sql::sql_schema,
+            sql::sql_plan,
             sql::sql_look_up,
             sql::sql_names,
             queries::saved_queries,

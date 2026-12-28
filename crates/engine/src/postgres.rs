@@ -20,7 +20,7 @@ use tokio::sync::Mutex;
 use tokio::task::AbortHandle;
 use tokio_postgres::config::{Host, SslMode};
 use tokio_postgres::error::ErrorPosition;
-use tokio_postgres::types::{Format, IsNull, ToSql, Type, to_sql_checked};
+use tokio_postgres::types::{Format, FromSql, IsNull, ToSql, Type, to_sql_checked};
 use tokio_postgres::{AsyncMessage, CancelToken, Client, Config, SimpleQueryMessage, SimpleQueryStream};
 use tokio_postgres_rustls::MakeRustlsConnect;
 use url::Url;
@@ -542,7 +542,46 @@ impl Postgres {
     }
 }
 
+/// What `explain` goes in front of the statement, and how long that is in characters.
+const EXPLAIN: &str = "explain (format json) ";
+/// For a statement with `$1` in it, as `pg_stat_statements` keeps them. From PostgreSQL 16.
+const EXPLAIN_GENERIC: &str = "explain (generic_plan, format json) ";
+
 impl Postgres {
+    /// How the server would run `sql`, as JSON. The statement isn't run: without
+    /// `analyze`, `explain` only plans. It's asked on the side connection, which
+    /// is read only and doesn't see what the user's own session set or made.
+    pub async fn plan(&self, sql: &str) -> Result<String> {
+        let side = self.side().await?;
+        let client = side.as_ref().expect("just connected");
+        let ours = |explain: &'static str| {
+            move |e: tokio_postgres::Error| {
+                let mut e = SqlError::from(e);
+                if e.code == "57014" {
+                    return SqlError::new(Trouble::Failed, "Planning this took over 5 seconds.");
+                }
+                // Counted in what was sent, which starts with our own words.
+                e.position = e.position.and_then(|p| p.checked_sub(explain.chars().count() as u32)).filter(|p| *p > 0);
+                e
+            }
+        };
+        // Prepared, so a second statement behind the first is refused instead of run.
+        let asked = client.prepare(&format!("{EXPLAIN}{sql}")).await.map_err(ours(EXPLAIN))?;
+        if asked.params().is_empty() {
+            let rows = client.query(&asked, &[]).await.map_err(ours(EXPLAIN))?;
+            return Ok(rows.first().map(|r| r.get::<_, Sent>(0).0).unwrap_or_default());
+        }
+        // It has $1 in it, and no values to go there. Given empty ones, the server
+        // would plan for those. So it's planned for any values, which can't be
+        // prepared. It is one statement, or preparing it above would have failed.
+        let rows = client.simple_query(&format!("{EXPLAIN_GENERIC}{sql}")).await.map_err(|e| {
+            let e = ours(EXPLAIN_GENERIC)(e);
+            let old = matches!(e.code.as_str(), "42601" | "22023");
+            SqlError { help: Some(if old { "Put real values where it says $1, $2. Only PostgreSQL 16 and later can plan without them." } else { "Put real values where it says $1, $2." }.into()), ..e }
+        })?;
+        Ok(rows.iter().find_map(|m| if let SimpleQueryMessage::Row(r) = m { r.get(0).map(str::to_owned) } else { None }).unwrap_or_default())
+    }
+
     /// The `show` column's text for rows whose `key` is one of these.
     pub async fn names(&self, table: u32, key: i16, show: i16, values: Vec<String>) -> Result<Vec<(String, Option<String>)>> {
         let schema = self.schema.lock().unwrap().clone();
@@ -593,6 +632,19 @@ fn state(answer: std::result::Result<Vec<SimpleQueryMessage>, tokio_postgres::Er
 }
 
 /// A value in the form the user saw it. PostgreSQL turns it into the column's type.
+/// A value as the bytes the server sent, for types whose bytes are their text, like `json`.
+struct Sent(String);
+
+impl FromSql<'_> for Sent {
+    fn from_sql(_: &Type, raw: &[u8]) -> std::result::Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        Ok(Self(std::str::from_utf8(raw)?.to_owned()))
+    }
+
+    fn accepts(_: &Type) -> bool {
+        true
+    }
+}
+
 #[derive(Debug)]
 struct AsText<'a>(&'a str);
 

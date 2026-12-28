@@ -136,6 +136,18 @@ While you work on the app itself, `npm run app` also lists the connections in `d
 - What you write is kept per connection, up to 1 MB, and is back the next time you open it. It's written to disk within half a second.
 - Both are encrypted in `history.db`, like history. Without a keychain they're only kept until the app closes.
 
+## How Explain works
+
+- Explain asks the server how it would run the selection, or the statement at the cursor, and draws the answer as a tree. Rows flow from right to left: a step takes the rows of the steps on its right. Nothing is run, so it needs no yes, also not for a `delete` on production.
+- Each step shows its own cost as a part of the whole plan, without that of its inputs, and how many rows the server expects. A step that runs more than once, like the inner side of a loop, counts for all its runs. Steps with a fifth of the cost or more are coloured. Hover or focus a step for everything the server says about it.
+- Above the tree is what often makes a statement slow: a whole table read for a few rows, a lookup for each row, a loop that runs very often, types that don't match, a sort or hash that went to disk. Pick one to see its step. These come from the server's numbers, which are estimates.
+- SQL Server also says which index it misses. The index is shown as a statement to copy, never created. Weigh it first: every index slows down writes.
+- PostgreSQL uses `explain (format json)`, one statement at a time. A statement with `$1` in it, as `pg_stat_statements` keeps them, is planned for any value. That needs PostgreSQL 16.
+- SQL Server uses `set showplan_xml on` and plans a whole batch, one tree for each statement. The login needs the `SHOWPLAN` permission.
+- The plan is asked on a connection of its own, so it doesn't see temporary tables, `set` options or the open transaction of the connection you run on. PostgreSQL gives up after 5 seconds, SQL Server after 30.
+- Only expected plans for now, not what a statement really did. The reader already understands those (`explain analyze`, `set statistics xml`): it then compares expected and real rows.
+- What to look for and the look of the tree come from NovaPad's plan preview.
+
 ## Addresses
 
 The connection dialog says how safe an address is. "Host and user" builds the address from fields, with a box for TLS on Redis and one to skip the certificate check. Addresses with other settings, sockets or connection strings stay under "Address".
@@ -153,6 +165,8 @@ npm run test:rust    # engine, no servers needed
 npm run test:db      # engine against the test servers
 npm run bench:map    # the map's speed targets, on the 5 million keys
 ```
+
+`src/planSamples` holds real plans from the test servers, for the plan reader's tests and the made-up data.
 
 ## Installers
 

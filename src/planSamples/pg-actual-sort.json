@@ -1,0 +1,77 @@
+[
+  {
+    "Plan": {
+      "Node Type": "Gather Merge",
+      "Parallel Aware": false,
+      "Async Capable": false,
+      "Startup Cost": 40295.15,
+      "Total Cost": 91826.45,
+      "Plan Rows": 441666,
+      "Plan Width": 24,
+      "Actual Startup Time": 117.109,
+      "Actual Total Time": 181.489,
+      "Actual Rows": 530000,
+      "Actual Loops": 1,
+      "Workers Planned": 2,
+      "Workers Launched": 2,
+      "Plans": [
+        {
+          "Node Type": "Sort",
+          "Parent Relationship": "Outer",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Startup Cost": 39295.13,
+          "Total Cost": 39847.21,
+          "Plan Rows": 220833,
+          "Plan Width": 24,
+          "Actual Startup Time": 102.683,
+          "Actual Total Time": 121.052,
+          "Actual Rows": 176667,
+          "Actual Loops": 3,
+          "Sort Key": ["quantity", "product_id"],
+          "Sort Method": "external merge",
+          "Sort Space Used": 7112,
+          "Sort Space Type": "Disk",
+          "Workers": [
+            {
+              "Worker Number": 0,
+              "Sort Method": "external merge",
+              "Sort Space Used": 6280,
+              "Sort Space Type": "Disk"
+            },
+            {
+              "Worker Number": 1,
+              "Sort Method": "external merge",
+              "Sort Space Used": 6464,
+              "Sort Space Type": "Disk"
+            }
+          ],
+          "Plans": [
+            {
+              "Node Type": "Seq Scan",
+              "Parent Relationship": "Outer",
+              "Parallel Aware": true,
+              "Async Capable": false,
+              "Relation Name": "order_items",
+              "Alias": "order_items",
+              "Startup Cost": 0.00,
+              "Total Cost": 6106.33,
+              "Plan Rows": 220833,
+              "Plan Width": 24,
+              "Actual Startup Time": 0.003,
+              "Actual Total Time": 10.245,
+              "Actual Rows": 176667,
+              "Actual Loops": 3,
+              "Workers": [
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "Planning Time": 0.053,
+    "Triggers": [
+    ],
+    "Execution Time": 195.241
+  }
+]

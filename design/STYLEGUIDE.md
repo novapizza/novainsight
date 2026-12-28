@@ -25,6 +25,7 @@ Values are in `src/index.css`. The user's data brings the colour, so these appea
 - Keychain: the system's store for secrets, whatever each system calls it.
 - Run: send a statement to the database. On SQL Server, a batch: say "statement" to the user anyway. Trail: the rows walked through, one card each. Follow: go from a value to the row it points at.
 - Jump: find something by name and open it. Raw: a result as plain text. Limit: where the app stops a query by itself.
+- Explain: ask how the server would run a statement, without running it. Plan: its answer. Step: one operation of a plan, named as the server names it. Never "node" or "operator". Expected: the server's own estimate, never "estimated rows".
 - Encrypted and checked are two things. Always say both.
 
 ## Edits

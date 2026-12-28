@@ -35,6 +35,8 @@ use crate::sql::{BATCH, BATCH_BYTES, Column, Engine, Event, How, LONG, LOOK_UP_L
 type Result<T> = std::result::Result<T, SqlError>;
 
 const LOOK_UP_SECONDS: u32 = 5;
+/// A statement with many joins can take the server a while to plan.
+const PLAN_SECONDS: u32 = 30;
 
 impl From<Error> for SqlError {
     fn from(e: Error) -> Self {
@@ -262,6 +264,35 @@ async fn fetch(client: &mut TdsClient, sql: String, values: &[String], timeout: 
     Ok(rows)
 }
 
+/// "SHOWPLAN permission denied in database", with what to do about it.
+fn no_permission(e: Error) -> SqlError {
+    let mut e = SqlError::from(e);
+    if e.code == "262" {
+        e.help = Some("Seeing plans is a permission of its own on SQL Server: grant showplan to this user.".into());
+    }
+    e
+}
+
+/// The first value of every row, whole however long: a plan can't be cut.
+async fn first_cells(client: &mut TdsClient, sql: String, seconds: u32) -> std::result::Result<Vec<String>, Error> {
+    let mut at = client.execute(sql, ExecuteOptions { timeout: Some(seconds), ..ExecuteOptions::default() }).await?;
+    let mut cells = Vec::new();
+    loop {
+        match at {
+            StatementResult::Rows => {
+                while let Some(r) = client.next_row().await? {
+                    cells.extend(r.first().and_then(|v| text(v, usize::MAX)));
+                }
+            }
+            StatementResult::NoRows { .. } => {}
+            StatementResult::End => break,
+        }
+        at = client.advance().await?;
+    }
+    client.close_query().await?;
+    Ok(cells)
+}
+
 /// Signs in, asks which version the server is, and leaves again.
 pub(crate) async fn version(address: &str) -> Result<String> {
     let target = target(address).map_err(|e| SqlError::new(Trouble::Failed, format!("This address can’t be used: {e}.")))?;
@@ -342,6 +373,8 @@ pub struct SqlServer {
     cancel: std::sync::Mutex<Option<Arc<CancelHandle>>>,
     runner: Runner,
     side: Mutex<Option<TdsClient>>,
+    /// Only plans what it's sent. Opened when the first plan is asked for.
+    plans: Mutex<Option<TdsClient>>,
     schema: std::sync::Mutex<Arc<Schema>>,
 }
 
@@ -384,6 +417,7 @@ impl SqlServer {
             cancel: std::sync::Mutex::default(),
             runner: Runner::default(),
             side: Mutex::default(),
+            plans: Mutex::default(),
             schema: std::sync::Mutex::default(),
         })
     }
@@ -569,14 +603,45 @@ impl SqlServer {
         rows.iter().map(find).collect()
     }
 
-    /// Runs a query of our own next to whatever the user is doing.
-    async fn look(&self, sql: String, values: &[String]) -> Result<Vec<Row>> {
+    /// The connection for what we ask ourselves, next to whatever the user is doing.
+    async fn side(&self) -> Result<tokio::sync::MutexGuard<'_, Option<TdsClient>>> {
         let mut side = self.side.lock().await;
         if side.as_ref().is_none_or(TdsClient::is_connection_dead) {
             let mut c = connect(&self.target).await?;
             fetch(&mut c, "set transaction isolation level read uncommitted; set lock_timeout 4000".into(), &[], None).await?;
             *side = Some(c);
         }
+        Ok(side)
+    }
+
+    /// How the server would run `sql`, as its estimated plan in XML. Nothing is
+    /// run: the connection this is asked on only ever plans. It doesn't see what
+    /// the user's own session set or made.
+    pub async fn plan(&self, sql: &str) -> Result<String> {
+        let mut plans = self.plans.lock().await;
+        if plans.as_ref().is_none_or(TdsClient::is_connection_dead) {
+            let mut c = connect(&self.target).await?;
+            // A plan comes as one value, however long. From the third on, the server plans what it's sent.
+            for set in ["set textsize -1; set lock_timeout 4000", "set showplan_xml on"] {
+                fetch(&mut c, set.into(), &[], None).await.map_err(no_permission)?;
+            }
+            *plans = Some(c);
+        }
+        let r = first_cells(plans.as_mut().expect("just connected"), sql.into(), PLAN_SECONDS).await;
+        if r.as_ref().is_err_and(|e| !matches!(e, Error::SqlServerError { .. })) {
+            // It may still be in the middle of something.
+            *plans = None;
+        }
+        match r {
+            Err(Error::TimeoutError(_)) => Err(SqlError::new(Trouble::Failed, format!("Planning this took over {PLAN_SECONDS} seconds."))),
+            Err(e) => Err(no_permission(e)),
+            Ok(plans) => Ok(plans.join("\n")),
+        }
+    }
+
+    /// Runs a query of our own next to whatever the user is doing.
+    async fn look(&self, sql: String, values: &[String]) -> Result<Vec<Row>> {
+        let mut side = self.side().await?;
         let r = fetch(side.as_mut().expect("just connected"), sql, values, Some(LOOK_UP_SECONDS)).await;
         if r.as_ref().is_err_and(|e| !matches!(e, Error::SqlServerError { .. })) {
             // It may still be in the middle of something.

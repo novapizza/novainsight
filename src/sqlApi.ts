@@ -93,6 +93,9 @@ export interface SqlApi {
    *  the user doesn't pick one. Rejects with a SqlError. */
   export(id: number, sql: string, format: Format, name: string, onRows: (rows: number) => void): Promise<Exported | null>;
   stop(id: number): Promise<void>;
+  /** How the server would run a statement, as it tells it: JSON from
+   *  PostgreSQL, XML from SQL Server. Nothing is run. Rejects with a SqlError. */
+  plan(id: number, sql: string): Promise<string>;
   schema(id: number): Promise<Schema>;
   /** Whole rows, in the order of the table's columns. */
   lookUp(id: number, look: LookUp): Promise<Row[]>;
@@ -115,6 +118,7 @@ const engine: SqlApi = {
     return invoke("sql_export", { id, wanted: { sql, format, name }, onRows });
   },
   stop: (id) => invoke("sql_stop", { id }),
+  plan: (id, sql) => invoke("sql_plan", { id, sql }),
   schema: (id) => invoke("sql_schema", { id }),
   lookUp: (id, look) => invoke("sql_look_up", { id, look }),
   names: (id, table, key, show, values) => invoke("sql_names", { id, table, key, show, values }),
