@@ -117,10 +117,16 @@ While you work on the app itself, `npm run app` also lists the connections in `d
 - Time: a query on PostgreSQL or SQL Server is stopped after a minute. Settings goes from 10 seconds to an hour, never to "no limit". The engine keeps the time, so SQL can't switch it off. It's in `settings.json` in the app's data folder.
 - Stop, the time limit and the memory limit work alike: the server is asked to stop, again every second. If it hasn't after 10 seconds, the connection is closed, which rolls back an open transaction. The server may need longer to notice.
 - Memory: results stop at 10,000 rows or 32 MB, counting 24 bytes for each cell. Values are cut at 64 KB. The drivers read a whole row before the engine sees it, so a query is also stopped when it makes the app grow by 256 MB. The list of tables stops at 20,000 tables or 200,000 columns, and the map at 100,000 prefixes.
-- A result is let go when the next one comes, or when you open another connection.
+- Each tab keeps the last result it got. It's let go when the next one comes, when the tab closes, or when you open another connection or database. A table's tab holds 100 rows.
 
 ## How Query works
 
+- The sidebar shows what the open connection holds as a tree under it: the server's databases, the schemas of the open one, their tables and views, and a table's columns. Each opens when you click it, and the app remembers what was open. A schema is listed whether or not it has tables. The arrow beside a table shows its columns, with the primary key and the foreign keys marked.
+- The server's own schemas (`pg_catalog`, `information_schema`, `sys`) are read when you open them, not before, and stay out of Jump.
+- Clicking a table shows its first 100 rows in a tab of its own, with the statement that read them above the rows. Nothing is written into the editor of the Query tab. The statement can be changed and run again right there, to look closer: Ctrl or ⌘ Enter runs it, and Explain shows how the server would run it. That tab only reads, so a statement that writes is refused. "Open in Query" puts the statement in the Query tab, which can write and hold a transaction. Jump opens a table the same way.
+- There is one tab for whatever table you clicked last, its name in italics: the next table takes its place. Double-click the tab or the table to keep it, or change its statement, filter, sort or follow a value in it. A table that has a tab comes forward in it. The middle mouse button closes a tab.
+- The tabs of tables run on a second connection that only reads, opened with the first table. So they don't wait for the statement that's running in the editor. On PostgreSQL they don't see what its open transaction changed. On SQL Server without snapshot isolation they wait for rows that an open transaction changed, your own too, until you press Stop or the time limit ends it.
+- Clicking another database signs in to it first. Only when that works does the same connection open there, which closes the one that was open, with its tabs, so an open transaction asks first. A database that refuses says why under its name, and nothing else changes. The databases stay in the order of their names, the open one too, and the one you clicked stays under the pointer while it opens. Past the first 8, the list is folded until you unfold it, which it remembers for the connection. Your saved queries and Doctor follow you there. What you wrote in the Query tab doesn't: each database has its own. Jump knows the tables of the database the address names, and goes back to it.
 - Results show as a grid or as raw text, one line per row. "Copy rows" copies all shown rows with tabs between the cells, for a spreadsheet.
 
 - Exporting to CSV or JSON runs the query again and writes every row, whole, straight to the file, so size doesn't matter. The time limit applies. Because it runs twice, only queries that just read can be exported, also where edits are allowed. The file appears when it's complete. In CSV, NULL is nothing and empty text is `""`; text that a spreadsheet would run gets an apostrophe in front, unless you turn that off. In JSON, equal column names get a number.
@@ -133,7 +139,7 @@ While you work on the app itself, `npm run app` also lists the connections in `d
 - SQL Server: `GO` on its own line ends a batch. A batch with variables or blocks runs as a whole. Of several results, the last one is shown.
 - PostgreSQL's `COPY` and parameters like `$1` aren't supported.
 - Ctrl or ⌘ S saves the selection, or the statement at the cursor, under a name. Saved queries belong to a connection, are listed above its tables, and are deleted with it. Up to 1,000 of 64 KB each. Saving under a name that's taken replaces that query.
-- What you write is kept per connection, up to 1 MB, and is back the next time you open it. It's written to disk within half a second.
+- What you write in the Query tab is kept for each database of a connection, up to 1 MB for the connection, and is back the next time you open it. A statement names the tables of one database, so it doesn't follow you to another. What's changed in a table's tab isn't kept. It's written to disk within half a second.
 - Both are encrypted in `history.db`, like history. Without a keychain they're only kept until the app closes.
 
 ## How Explain works

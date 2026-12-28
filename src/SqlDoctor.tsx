@@ -8,6 +8,8 @@ import { spare, type SqlCheckup, sqlDoctorApi as api, type SqlFinding, sqlWords 
 
 interface Props {
   connection: Connection;
+  /** The database to check, when it's another than the address names. */
+  database: string | null;
   /** Kept in the background, so a check goes on behind the Query screen. */
   hidden: boolean;
   /** Puts SQL in the editor. Running it is up to the user. */
@@ -17,7 +19,7 @@ interface Props {
 
 /** Doctor for a SQL database. It only reads, on a connection of its own, so
  *  there's nothing here to lock or to undo. */
-export function SqlDoctor({ connection, hidden, onQuery, say }: Props) {
+export function SqlDoctor({ connection, database, hidden, onQuery, say }: Props) {
   const [checkup, setCheckup] = useState<SqlCheckup | null>(null);
   const [error, setError] = useState("");
   const [picked, setPicked] = useState<string | null>(null);
@@ -28,14 +30,14 @@ export function SqlDoctor({ connection, hidden, onQuery, say }: Props) {
 
   const check = useCallback(async () => {
     setError("");
-    const { result, over } = run("Checking", (tell) => api.checkUp(connection.url, tell));
+    const { result, over } = run("Checking", (tell) => api.checkUp(connection.url, database, tell));
     try {
       const c = await result;
       if (over() && c) setCheckup(c);
     } catch (e) {
       if (over()) setError(String(e));
     }
-  }, [run, connection.url]);
+  }, [run, connection.url, database]);
   useEffect(() => void check(), [check]);
 
   const findings = checkup?.findings ?? [];

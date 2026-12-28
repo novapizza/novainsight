@@ -2,7 +2,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use nova_engine::sql::{Column, Event, LookUp, Outcome, Row, SqlError, Transaction, Trouble};
+use nova_engine::address::in_database;
+use nova_engine::sql::{Column, Event, LookUp, Outcome, Row, SqlError, Table, Transaction, Trouble};
 use nova_engine::sqlserver::SqlServer;
 
 const URL: &str = "sqlserver://sa:Nova-dev-2026@127.0.0.1:11433/Billing?trustServerCertificate=true";
@@ -195,4 +196,108 @@ async fn says_why_it_cannot_connect() {
     // The test server's certificate is its own.
     let e = error("sqlserver://sa:Nova-dev-2026@127.0.0.1:11433/Billing").await;
     assert!(e.help.is_some_and(|h| h.contains("trustServerCertificate")), "{}", e.message);
+}
+
+#[tokio::test]
+#[ignore = "needs the local test servers"]
+async fn names_schemas_without_tables_and_the_servers_own() {
+    let db = SqlServer::open(URL, false, false).await.unwrap();
+    run(&db, "drop schema if exists t_nova_empty").await.unwrap();
+    run(&db, "create schema t_nova_empty").await.unwrap();
+    let s = db.schema().await.unwrap();
+    run(&db, "drop schema t_nova_empty").await.unwrap();
+    assert_eq!(s.database, "Billing");
+    let system = |name: &str| s.schemas.iter().find(|n| n.name == name).map(|n| n.system);
+    assert_eq!((system("t_nova_empty"), system("dbo"), system("sys"), system("INFORMATION_SCHEMA"), system("db_owner"), system("guest")), (Some(false), Some(false), Some(true), Some(true), None, None));
+    assert!(s.schemas.is_sorted_by_key(|n| n.system), "{:?}", s.schemas);
+    assert!(s.tables.iter().all(|t| system(&t.schema) == Some(false)), "the server's own stay out of the list");
+}
+
+#[tokio::test]
+#[ignore = "needs the local test servers"]
+async fn reads_the_tables_of_one_schema() {
+    let db = SqlServer::open(URL, false, false).await.unwrap();
+    let drop = "drop view if exists [t_nova One's].seen; drop table if exists [t_nova One's].t; drop schema if exists [t_nova One's]";
+    run(&db, drop).await.unwrap();
+    run(&db, "create schema [t_nova One's]").await.unwrap();
+    run(&db, "create table [t_nova One's].t (a nvarchar(20), n decimal(9,3) not null, b int not null, primary key (b, n))").await.unwrap();
+    run(&db, "create view [t_nova One's].seen as select n from [t_nova One's].t").await.unwrap();
+    let s = db.schema().await.unwrap();
+    for schema in ["t_nova One's", "dbo"] {
+        // Another test makes and drops a table in `dbo` at the same time.
+        let of = |tables: &[Table]| tables.iter().filter(|t| t.schema == schema && !t.name.starts_with("t_nova_")).map(|t| format!("{t:?}")).collect::<Vec<_>>();
+        let whole = of(&s.tables);
+        assert!(!whole.is_empty());
+        assert_eq!(whole, of(&db.tables_in(schema).await.unwrap()));
+    }
+    run(&db, drop).await.unwrap();
+    assert!(db.tables_in("t_nova One's").await.unwrap().is_empty() && db.tables_in("' or 1=1 --").await.unwrap().is_empty());
+
+    let own = db.tables_in("sys").await.unwrap();
+    let objects = own.iter().find(|t| t.name == "objects").unwrap();
+    let num = |name: &str| objects.columns.iter().find(|c| c.name == name).unwrap().num;
+    // Their numbers are negative on the server, and have to stay apart here.
+    assert_eq!(own.iter().map(|t| t.id).collect::<std::collections::HashSet<_>>().len(), own.len());
+    assert!(own.iter().all(|t| t.id != 0 && !t.columns.is_empty()));
+    // Both what was just read and what was known before can be looked in.
+    let look = LookUp { table: objects.id, columns: vec![num("name")], values: vec!["orders".into()], limit: 5 };
+    assert_eq!(db.look_up(&look).await.unwrap().len(), 1);
+    let orders = s.tables.iter().find(|t| t.schema == "dbo" && t.name == "orders").unwrap();
+    assert_eq!(db.names(orders.id, 1, 1, vec!["5".into()]).await.unwrap().len(), 1);
+    let mut columns: Vec<Column> = Vec::new();
+    db.run("select o.id, s.name from dbo.orders o join sys.objects s on s.object_id = o.id", false, LIMIT, |e| if let Event::Columns(c) = e { columns = c }).await.unwrap();
+    assert_eq!(columns[0].table, Some(orders.id));
+    assert!(db.tables_in("INFORMATION_SCHEMA").await.unwrap().iter().any(|t| t.name == "TABLES" && t.kind == "view"));
+    assert!(db.schema().await.unwrap().tables.iter().all(|t| t.schema != "sys"));
+}
+
+#[tokio::test]
+#[ignore = "needs the local test servers"]
+async fn every_system_view_listed_can_be_selected_from() {
+    let db = SqlServer::open(URL, false, true).await.unwrap();
+    for schema in ["sys", "INFORMATION_SCHEMA"] {
+        for t in db.tables_in(schema).await.unwrap() {
+            let r = run(&db, &format!("select top (0) * from [{schema}].[{}]", t.name)).await;
+            assert!(r.is_ok(), "{schema}.{}: {}", t.name, r.unwrap_err());
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs the local test servers"]
+async fn lists_databases_and_opens_another() {
+    let db = SqlServer::open(URL, false, true).await.unwrap();
+    let all = db.databases().await.unwrap();
+    let of = |name: &str| all.iter().find(|d| d.name == name).map(|d| (d.current, d.open, d.system));
+    assert_eq!((of("Billing"), of("master")), (Some((true, true, false)), Some((false, true, true))));
+
+    let other = SqlServer::open(&in_database(URL, "master").unwrap(), false, true).await.unwrap();
+    let s = other.schema().await.unwrap();
+    assert_eq!((s.database.as_str(), other.name.as_str()), ("master", "127.0.0.1:11433/master"));
+    assert!(s.schemas.iter().any(|n| n.name == "dbo" && !n.system), "{:?}", s.schemas);
+}
+
+/// What a table's tab relies on: it runs on a connection of its own, which has
+/// to read the tables once before its columns and rows can be followed.
+#[tokio::test]
+#[ignore = "needs the local test servers"]
+async fn a_second_connection_knows_tables_once_it_read_them() {
+    let first = SqlServer::open(URL, false, false).await.unwrap();
+    let known = first.schema().await.unwrap();
+    let orders = known.tables.iter().find(|t| t.schema == "dbo" && t.name == "orders").unwrap();
+    let second = SqlServer::open(URL, false, true).await.unwrap();
+    async fn columns(db: &SqlServer) -> Vec<Column> {
+        let mut columns = Vec::new();
+        db.run("select top (3) * from dbo.orders", false, LIMIT, |e| if let Event::Columns(c) = e { columns = c }).await.unwrap();
+        columns
+    }
+    let look = LookUp { table: orders.id, columns: vec![1], values: vec!["90412".into()], limit: 5 };
+    assert!(columns(&second).await.iter().all(|c| c.table.is_none()), "nothing is known yet");
+    assert!(second.look_up(&look).await.is_err());
+    second.schema().await.unwrap();
+    let now = columns(&second).await;
+    // The same numbers as on the first connection, so the window's tables fit both.
+    assert_eq!((now[0].table, now[1].num), (Some(orders.id), Some(2)));
+    assert_eq!(second.look_up(&look).await.unwrap().len(), 1);
+    assert_eq!(second.names(orders.id, 1, 1, vec!["90412".into()]).await.unwrap().len(), 1);
 }

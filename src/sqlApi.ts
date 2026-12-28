@@ -57,8 +57,31 @@ export interface Link {
   indexed: boolean;
 }
 
+/** A schema, whether or not it holds tables. */
+export interface Namespace {
+  name: string;
+  /** The server's own, like `pg_catalog` or `sys`. Its tables are read when it's opened. */
+  system: boolean;
+}
+
+/** A database on the same server. */
+export interface DatabaseName {
+  name: string;
+  /** The one this connection is in. */
+  current: boolean;
+  /** This user may connect to it. */
+  open: boolean;
+  /** The server's own, like `master`. */
+  system: boolean;
+}
+
 export interface Schema {
   version: string;
+  /** The database these are in. */
+  database: string;
+  /** Every schema this user may use, with or without tables. */
+  schemas: Namespace[];
+  /** Tables of the schemas that aren't the server's own. */
   tables: Table[];
   links: Link[];
   /** There are more tables or columns than these. */
@@ -84,7 +107,8 @@ export interface Exported {
 }
 
 export interface SqlApi {
-  open(url: string, readOnly: boolean): Promise<Server>;
+  /** `database` is another one on the same server than the address names. */
+  open(url: string, readOnly: boolean, database?: string | null): Promise<Server>;
   close(id: number): Promise<void>;
   setReadOnly(id: number, on: boolean): Promise<void>;
   /** Rejects with a SqlError. */
@@ -97,6 +121,10 @@ export interface SqlApi {
    *  PostgreSQL, XML from SQL Server. Nothing is run. Rejects with a SqlError. */
   plan(id: number, sql: string): Promise<string>;
   schema(id: number): Promise<Schema>;
+  /** The databases of the server this connection is on. */
+  databases(id: number): Promise<DatabaseName[]>;
+  /** The tables of one schema, the server's own too. They aren't in `schema`. */
+  tablesIn(id: number, schema: string): Promise<Table[]>;
   /** Whole rows, in the order of the table's columns. */
   lookUp(id: number, look: LookUp): Promise<Row[]>;
   /** What to call the rows of a table with these keys. */
@@ -104,7 +132,7 @@ export interface SqlApi {
 }
 
 const engine: SqlApi = {
-  open: (url, readOnly) => invoke("sql_open", { url, readOnly }),
+  open: (url, readOnly, database) => invoke("sql_open", { url, readOnly, database: database ?? null }),
   close: (id) => invoke("sql_close", { id }),
   setReadOnly: (id, on) => invoke("sql_set_read_only", { id, on }),
   run(id, sql, confirmed, on) {
@@ -120,6 +148,8 @@ const engine: SqlApi = {
   stop: (id) => invoke("sql_stop", { id }),
   plan: (id, sql) => invoke("sql_plan", { id, sql }),
   schema: (id) => invoke("sql_schema", { id }),
+  databases: (id) => invoke("sql_databases", { id }),
+  tablesIn: (id, schema) => invoke("sql_tables_in", { id, schema }),
   lookUp: (id, look) => invoke("sql_look_up", { id, look }),
   names: (id, table, key, show, values) => invoke("sql_names", { id, table, key, show, values }),
 };
