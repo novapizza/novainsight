@@ -227,6 +227,12 @@ impl Database {
         either!(self, db => db.schema().await)
     }
 
+    /// How the server would run `sql`, without running it: JSON from
+    /// PostgreSQL, XML from SQL Server. The window reads both.
+    pub async fn plan(&self, sql: &str) -> Result<String> {
+        either!(self, db => db.plan(sql).await)
+    }
+
     pub async fn look_up(&self, l: &LookUp) -> Result<Vec<Row>> {
         either!(self, db => db.look_up(l).await)
     }

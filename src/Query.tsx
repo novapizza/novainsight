@@ -1,4 +1,4 @@
-import { Bookmark, Copy, Download, Pencil, Play, RefreshCw, Square, Table2 } from "lucide-react";
+import { Bookmark, Copy, Download, Pencil, Play, RefreshCw, Square, Table2, Waypoints } from "lucide-react";
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { Connection, Server } from "./api";
@@ -8,6 +8,8 @@ import { count } from "./format";
 import { Grid, type Sort } from "./Grid";
 import { known, remember } from "./search";
 import { ACCENT_BUTTON, BUTTON, Confirm, FIELD, ICON_BUTTON, type Message, ReadOnly, ROW, Segments } from "./parts";
+import { type PlanStatement, readPlan } from "./plan";
+import { PlanTree } from "./PlanTree";
 import { drafts, queriesApi, type SavedQuery } from "./queries";
 import { Raw } from "./Raw";
 import { SaveQuery } from "./SaveQuery";
@@ -74,6 +76,9 @@ export function Query({ connection, hidden = false, wish, sidebar, onTransaction
   const [notices, setNotices] = useState<string[]>([]);
   const [error, setError] = useState<SqlError | null>(null);
   const [result, setResult] = useState<Result | null>(null);
+  /** How the server would run the last statement Explain was asked for. It takes the result's place. */
+  const [plan, setPlan] = useState<PlanStatement[] | null>(null);
+  const [planning, setPlanning] = useState(false);
   const [transaction, setTransaction] = useState<Transaction>("none");
   const [asking, setAsking] = useState<{ sql: string; from: number | null } | null>(null);
   const [filter, setFilter] = useState("");
@@ -169,6 +174,8 @@ export function Query({ connection, hidden = false, wish, sidebar, onTransaction
     if (!db || running || !what) return;
     const mine = ++run.current;
     let got: Result | null = null;
+    setPlan(null);
+    setPlanning(false);
     setRunning(true);
     setStopping(false);
     setStatus("");
@@ -210,6 +217,35 @@ export function Query({ connection, hidden = false, wish, sidebar, onTransaction
       setTrail(null);
       setError(e);
       if (e.position && what.from !== null) editor.current?.fail(what.from + offsetOf(what.sql, e.position), e.message);
+    });
+  };
+  /** Asks how the server would run it. That doesn't run it, so nothing is confirmed or changed. */
+  const explain = (what: { sql: string; from: number | null } | null) => {
+    if (!db || running || planning || !what) return;
+    const mine = ++run.current;
+    const fail = (e: SqlError) => {
+      setError(e);
+      if (e.position && what.from !== null) editor.current?.fail(what.from + offsetOf(what.sql, e.position), e.message);
+    };
+    setPlanning(true);
+    setStatus("");
+    setError(null);
+    setNotices([]);
+    sqlApi.plan(db.id, what.sql).then((answer) => {
+      if (mine !== run.current) return;
+      setPlanning(false);
+      try {
+        setPlan(readPlan(connection.engine, answer));
+      } catch (e) {
+        return fail({ kind: "failed", message: e instanceof Error ? e.message : String(e), help: null, position: null, transaction });
+      }
+      setResult(null);
+      setTrail(null);
+      setStatus("Planned, not run");
+    }, (raw) => {
+      if (mine !== run.current) return;
+      setPlanning(false);
+      fail(asError(raw));
     });
   };
   const exportTo = (format: Format) => {
@@ -340,7 +376,8 @@ export function Query({ connection, hidden = false, wish, sidebar, onTransaction
       <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2.5 border-b border-line bg-toolbar p-2.5">
         {running ? <button className={BUTTON} disabled={stopping} onClick={stop}><Square size={16} /> Stop</button> : <button className={ACCENT_BUTTON} disabled={!db} onClick={() => start(editor.current?.chosen() ?? null)}><Play size={16} /> Run</button>}
         <kbd className="rounded-md border border-line px-1.5 py-0.5 font-sans text-[10px]">{running ? "Esc" : runKey}</kbd>
-        <span role="status" className="text-fg tabular-nums">{failed ? "" : !db ? "Connecting…" : stopping && running ? "Stopping…" : exported !== null ? (exported ? `Exporting, ${count(exported)} rows` : "Exporting…") : running ? <Running /> : status}</span>
+        <button className={BUTTON} disabled={!db || running || planning} title="See how the server would run it, without running it" onClick={() => explain(editor.current?.chosen() ?? null)}><Waypoints size={16} /> Explain</button>
+        <span role="status" className="text-fg tabular-nums">{failed ? "" : !db ? "Connecting…" : planning ? "Planning…" : stopping && running ? "Stopping…" : exported !== null ? (exported ? `Exporting, ${count(exported)} rows` : "Exporting…") : running ? <Running /> : status}</span>
         {transaction !== "none" && (
           <span className="flex items-center gap-2">
             <span className="text-warning-text">{transaction === "open" ? "Transaction open" : "Transaction failed"}</span>
@@ -369,12 +406,14 @@ export function Query({ connection, hidden = false, wish, sidebar, onTransaction
         <div className="flex flex-1 items-center justify-center p-6"><p role="alert" className="max-w-lg rounded-lg border border-line bg-danger-subtle px-3 py-2 text-fg select-text">{failed}</p></div>
       ) : running && !result?.rows.length ? (
         <div className="flex-1" />
+      ) : plan ? (
+        <PlanTree plan={plan} onCopy={(text, done) => void copy(text, done)} />
       ) : result && view === "raw" ? (
         <Raw key={run.current} columns={result.columns} rows={result.rows} order={order} />
       ) : result ? (
         <Grid key={run.current} columns={result.columns} rows={result.rows} order={order} sort={sort} onSort={setSort} linked={linked} named={named} nameOf={(c, v) => names[`${lead[c]!.table} ${v}`] ?? undefined} from={trail?.row ?? null} onFollow={follow} onSee={see} onCopy={(v) => void copy(v, "Value copied")} />
       ) : (
-        <div className="flex flex-1 items-center justify-center p-6 text-center">{running || error || status ? "" : "Pick a table, or write a query"}</div>
+        <div className="flex flex-1 items-center justify-center p-6 text-center">{running || planning || error || status ? "" : "Pick a table, or write a query"}</div>
       )}
       {trail && db && schema ? (
         <Trail db={db.id} engine={connection.engine} schema={schema} steps={trail.steps} onSteps={(steps) => setTrail(steps.length ? { ...trail, steps } : null)} onCopy={(sql) => void copy(sql, "Trail copied")} />

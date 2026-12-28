@@ -1,3 +1,6 @@
+// Real plans, of a join on each kind of server.
+import sqlServerPlan from "./planSamples/ms-join.xml?raw";
+import postgresPlan from "./planSamples/pg-join.json?raw";
 import type { Column, Outcome, Row, Schema, SqlApi, SqlError, Table } from "./sqlApi";
 
 const table = (id: number, name: string, rows: number, columns: [string, string][], key = [1]): Table => ({ id, schema: "public", name, kind: "table", rows, key, columns: columns.map(([n, type], i) => ({ num: i + 1, name: n, type })) });
@@ -26,14 +29,16 @@ const data: Record<number, Row[]> = {
 };
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** The table a statement reads, with or without a schema and quotes. */
+const FROM = /\bfrom\s+(?:["[]?(?:public|dbo)["\]]?\.)?["[]?(\w+)["\]]?/i;
 
 /** Understands `select … from <table> … limit <n>`, or `top (<n>)`, and shows all of the table's columns. */
 export function mockSql(): SqlApi {
-  const open = new Map<number, { readOnly: boolean; production: boolean }>();
+  const open = new Map<number, { readOnly: boolean; production: boolean; sqlServer: boolean }>();
   let ids = 0;
   return {
     async open(url, readOnly) {
-      open.set(++ids, { readOnly, production: url.includes("prod") });
+      open.set(++ids, { readOnly, production: url.includes("prod"), sqlServer: url.includes("billing") });
       return { id: ids, name: url };
     },
     async close(id) {
@@ -54,7 +59,7 @@ export function mockSql(): SqlApi {
         if (production && !confirmed) fail("confirm", "This writes to production.");
         return { ...done, rows: 1, notices: ["The made-up data doesn’t change."] };
       }
-      const from = /\bfrom\s+(?:(?:public|dbo)\.)?["[]?(\w+)["\]]?/i.exec(sql);
+      const from = FROM.exec(sql);
       const t = mockSchema.tables.find((x) => x.name === from?.[1]);
       if (!t) return fail("failed", `relation "${from?.[1] ?? ""}" does not exist`, from ? from.index + from[0].length - from[1].length + 1 : 1);
       const rows = data[t.id].slice(0, Number(/\b(?:limit\s+|top\s*\()(\d+)/i.exec(sql)?.[1] ?? 1e4));
@@ -69,6 +74,12 @@ export function mockSql(): SqlApi {
       return { path: name + "." + format.kind + ", made up, nothing was written", rows: from ? data[from.id].length : 0, elapsedMs: 400, transaction: "none" };
     },
     stop: async () => {},
+    async plan(id, sql) {
+      await wait(150);
+      const from = FROM.exec(sql);
+      if (from && !mockSchema.tables.some((t) => t.name === from[1])) throw { kind: "failed", message: `relation "${from[1]}" does not exist`, help: null, position: from.index + from[0].length - from[1].length + 1, transaction: "none" } satisfies SqlError;
+      return open.get(id)!.sqlServer ? sqlServerPlan : postgresPlan;
+    },
     schema: async () => mockSchema,
     async lookUp(_, l) {
       await wait(60);

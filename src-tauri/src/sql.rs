@@ -112,6 +112,12 @@ pub async fn sql_schema(id: u32, open: State<'_, Databases>) -> Result<Arc<Schem
     open.get(id)?.schema().await.map_err(text)
 }
 
+/// How the server would run it. Nothing is run, so nothing has to be confirmed.
+#[tauri::command]
+pub async fn sql_plan(id: u32, sql: String, open: State<'_, Databases>) -> std::result::Result<String, SqlError> {
+    open.get(id).map_err(|m| SqlError::new(Trouble::Failed, m))?.plan(&sql).await
+}
+
 #[tauri::command]
 pub async fn sql_look_up(id: u32, look: LookUp, open: State<'_, Databases>) -> Result<Vec<Row>> {
     open.get(id)?.look_up(&look).await.map_err(text)

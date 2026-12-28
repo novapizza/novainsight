@@ -1,0 +1,50 @@
+[
+  {
+    "Plan": {
+      "Node Type": "Index Scan",
+      "Parallel Aware": false,
+      "Async Capable": false,
+      "Scan Direction": "Forward",
+      "Index Name": "customers_pkey",
+      "Relation Name": "customers",
+      "Alias": "c",
+      "Startup Cost": 0.29,
+      "Total Cost": 230.14,
+      "Plan Rows": 49,
+      "Plan Width": 19,
+      "Index Cond": "(id < 50)",
+      "Plans": [
+        {
+          "Node Type": "Aggregate",
+          "Strategy": "Plain",
+          "Partial Mode": "Simple",
+          "Parent Relationship": "SubPlan",
+          "Subplan Name": "SubPlan 1",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Startup Cost": 4.50,
+          "Total Cost": 4.51,
+          "Plan Rows": 1,
+          "Plan Width": 8,
+          "Plans": [
+            {
+              "Node Type": "Index Only Scan",
+              "Parent Relationship": "Outer",
+              "Parallel Aware": false,
+              "Async Capable": false,
+              "Scan Direction": "Forward",
+              "Index Name": "orders_by_customer",
+              "Relation Name": "orders",
+              "Alias": "o",
+              "Startup Cost": 0.42,
+              "Total Cost": 4.49,
+              "Plan Rows": 4,
+              "Plan Width": 0,
+              "Index Cond": "(customer_id = c.id)"
+            }
+          ]
+        }
+      ]
+    }
+  }
+]
