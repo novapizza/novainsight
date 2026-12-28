@@ -56,6 +56,12 @@ While you work on the app itself, `npm run app` also lists the connections in `d
 - Saved queries and what you were writing go by the name, so renaming one starts it empty.
 - The file is plain text, so keep passwords that matter out of it. A release build doesn't read it.
 
+## Connection status
+
+- Each connection in the list has a mark: a green dot when its server answered, a red warning sign when it didn't, a grey dot while it's being asked. Point at the connection for the server's version, how long it took and when, or for why it can't connect.
+- A check connects, signs in, asks the server for its version and leaves again. It reads nothing of yours, and gives up after 10 seconds.
+- Connections are checked when the app starts and when you save one. Never again by themselves: a wrong password tried over and over can lock an account. The arrows beside "Connections" check them all again.
+
 ## How editing works
 
 - Edits wait until you press Write. All changes to a key go in one transaction, and only if nobody changed those rows since you opened them.

@@ -242,6 +242,14 @@ async fn fetch(client: &mut TdsClient, sql: String, values: &[String], timeout: 
     Ok(rows)
 }
 
+/// Signs in, asks which version the server is, and leaves again.
+pub(crate) async fn version(address: &str) -> Result<String> {
+    let target = target(address).map_err(|e| SqlError::new(Trouble::Failed, format!("This address can’t be used: {e}.")))?;
+    let mut client = connect(&target).await?;
+    let rows = fetch(&mut client, "select cast(serverproperty('ProductVersion') as nvarchar(40))".into(), &[], Some(5)).await?;
+    Ok(rows.into_iter().next().and_then(|r| r.into_iter().next().flatten()).unwrap_or_default())
+}
+
 /// A connection that belongs to nobody else, for Doctor. It reads uncommitted
 /// data, waits two seconds for a lock at most and loses any deadlock, so it
 /// holds nobody up.

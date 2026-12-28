@@ -74,6 +74,7 @@ fn main() {
             settings::save_settings,
             connections::connections,
             connections::own_connections,
+            connections::connection_status,
             connections::save_connection,
             connections::address_safety,
             connections::pick_certificate,

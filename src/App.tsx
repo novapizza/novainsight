@@ -19,6 +19,7 @@ import { Query, type Wish } from "./Query";
 import { type Settings, settingsApi } from "./settings";
 import { SettingsDialog } from "./SettingsDialog";
 import { SqlDoctor } from "./SqlDoctor";
+import { StatusMark, statusText, useStatus } from "./status";
 
 const jumpKey = /mac/i.test(navigator.userAgent) ? "⌘K" : "Ctrl K";
 
@@ -114,6 +115,9 @@ export function App() {
   const [saved, setSaved] = useState<Connection[]>([]);
   /** From the developer's own file, in builds made for development. */
   const [own, setOwn] = useState<Connection[]>([]);
+  const servers = useMemo(() => [...saved, ...own, ...localServers], [saved, own]);
+  const { status, check } = useStatus(servers);
+  const checking = servers.some((c) => (status[c.url]?.state ?? "checking") === "checking");
   /** The dialog: a connection to edit, or "new". */
   const [editing, setEditing] = useState<Saved | "new" | null>(null);
   const [inMemory, setInMemory] = useState(false);
@@ -259,6 +263,8 @@ export function App() {
     const isNew = editing === "new";
     setSaved((l) => (isNew ? [...l, c] : l.map((o) => (o.saved?.id === s.id ? c : o))));
     setEditing(null);
+    // The address or the password may be another now.
+    check([c]);
     // The open connection reopens with what changed.
     if (isNew || current?.saved?.id === s.id) open(c);
     else setMessage({ kind: "done", text: "Connection saved" });
@@ -284,7 +290,6 @@ export function App() {
   const picked = view && find(view, selected) ? selected : [];
   const node = view && find(view, picked);
   const legend = LEGEND[mode].map((l, index) => ({ ...l, index })).filter((l) => mode !== "types" || (shot?.root.types[l.index] ?? 0) > 0);
-  const servers = useMemo(() => [...saved, ...own, ...localServers], [saved, own]);
 
   return (
     <div className="flex h-full flex-col">
@@ -303,13 +308,20 @@ export function App() {
       </header>
       <div className="flex min-h-0 flex-1">
         <nav className="flex w-54 shrink-0 flex-col gap-1 overflow-auto border-r border-line bg-toolbar p-2.5">
-          <h2 className="px-2.5 py-1 font-semibold text-fg">Connections</h2>
+          <div className="flex shrink-0 items-center pl-2.5">
+            <h2 className="mr-auto py-1 font-semibold text-fg">Connections</h2>
+            <button aria-label="Check connections again" title="Check connections again" disabled={checking} onClick={() => check(servers)} className="flex size-6 items-center justify-center rounded-md enabled:hover:text-fg disabled:text-fg-disabled">
+              <RefreshCw size={14} className={checking ? "motion-safe:animate-spin" : ""} />
+            </button>
+          </div>
           {servers.map((c) => (
-            <div key={c.url} className="group relative shrink-0">
+            <div key={c.url} title={statusText(status[c.url])} className="group relative shrink-0">
               <button aria-current={c === current} onClick={() => open(c)} className={`${ROW} h-10 ${c.saved ? "pr-9!" : ""} ${c === current ? "bg-accent text-on-accent" : "hover:bg-toolbar-hover"}`}>
+              <StatusMark status={status[c.url]} selected={c === current} />
               <span className="min-w-0">
                 <span className={`block truncate ${c === current ? "" : "text-fg"}`}>{c.name}</span>
                 <span className="block truncate text-[10px]">{c.detail}</span>
+                <span className="sr-only">{statusText(status[c.url])}</span>
               </span>
             </button>
               {c.saved && (

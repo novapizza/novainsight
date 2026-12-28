@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use nova_engine::address::{Safety, join, safety, same_server, split};
 use nova_engine::history::Store;
+use nova_engine::status::{Reached, reach};
 use serde::{Deserialize, Serialize};
 use tauri::{State, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
@@ -273,6 +274,14 @@ pub async fn connections(book: State<'_, Book>) -> Result<Vec<Saved>> {
 #[tauri::command]
 pub async fn own_connections(book: State<'_, Book>) -> Result<Vec<Listed>> {
     book.listed()
+}
+
+/// Whether a connection's server answers now. It signs in and leaves again,
+/// so the error is the one opening the connection would give.
+#[tauri::command]
+pub async fn connection_status(url: String, book: State<'_, Book>) -> Result<Reached> {
+    let (address, _) = book.resolve(&url)?;
+    reach(&address).await
 }
 
 /// None while the address isn't one yet.

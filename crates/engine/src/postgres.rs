@@ -236,6 +236,14 @@ pub(crate) async fn alone(address: &str) -> Result<(Client, AbortHandle, MakeRus
     Ok((client, task, tls))
 }
 
+/// Signs in, asks which version the server is, and leaves again.
+pub(crate) async fn version(address: &str) -> Result<String> {
+    let (client, task, _) = alone(address).await?;
+    let row = client.query_one("select split_part(current_setting('server_version'), ' ', 1)", &[]).await;
+    task.abort();
+    Ok(row?.get(0))
+}
+
 impl Postgres {
     pub async fn open(address: &str, production: bool, read_only: bool) -> Result<Self> {
         let notices = Notices::default();

@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { type Connection, type Engine, type Environment, usesMock } from "./api";
+import { type Connection, type Engine, type Environment, localServers, usesMock } from "./api";
 
 /** A saved connection as the engine tells it. The password stays in the keychain. */
 export interface Saved {
@@ -36,12 +36,21 @@ export interface Safety {
   way: "open" | "maybe" | "unchecked" | "checked";
 }
 
+/** What a server said when it was asked. */
+export interface Reached {
+  /** The server and its version, like `PostgreSQL 17.2`. */
+  server: string;
+  ms: number;
+}
+
 interface ConnectionsApi {
   /** null while the address isn't one yet. */
   safety(address: string): Promise<Safety | null>;
   list(): Promise<Saved[]>;
   /** The developer's own, from a file. None in a release build. */
   own(): Promise<Own[]>;
+  /** Signs in to the server of a connection and leaves again. Rejects with why it can't. */
+  status(url: string): Promise<Reached>;
   save(entry: Entry): Promise<Saved>;
   remove(id: string): Promise<void>;
   /** A certificate file's full path, null when none is picked. */
@@ -54,6 +63,7 @@ const engine: ConnectionsApi = {
   safety: (address) => invoke("address_safety", { address }),
   list: () => invoke("connections"),
   own: () => invoke("own_connections"),
+  status: (url) => invoke("connection_status", { url }),
   save: (entry) => invoke("save_connection", { entry }),
   remove: (id) => invoke("delete_connection", { id }),
   pickCertificate: () => invoke("pick_certificate"),
@@ -66,6 +76,14 @@ function mock(): ConnectionsApi {
     safety: async (address) => ({ local: /localhost|127\.0\.0\.1/.test(address), way: address.startsWith("redis:") ? "open" : "checked" }),
     list: async () => list,
     own: async () => [],
+    async status(url) {
+      await new Promise((r) => setTimeout(r, 600));
+      const address = list.find((c) => `saved:${c.id}` === url)?.address ?? url;
+      // A host with "down" in it shows what a server that doesn't answer looks like.
+      if (address.includes("down")) throw "The server didn’t answer in time.";
+      const engine = localServers.find((c) => c.url === url)?.engine ?? engineOf(address);
+      return { server: { redis: "Redis 8.2.1", postgres: "PostgreSQL 17.2", sqlserver: "SQL Server 16.0.4135.4" }[engine], ms: 12 };
+    },
     async save(e) {
       if (!/^(rediss?|postgres(ql)?|sqlserver|mssql):\/\/./.test(e.address)) throw "Enter an address like redis://host:6379/0, postgres://user@host/database or sqlserver://user@host/database";
       const old = list.find((c) => c.id === e.id);

@@ -12,5 +12,6 @@ pub mod sql;
 pub mod sql_doctor;
 pub mod sqlserver;
 mod sqlserver_doctor;
+pub mod status;
 pub mod redis_map;
 mod tls;
