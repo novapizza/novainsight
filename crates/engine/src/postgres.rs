@@ -21,7 +21,7 @@ use tokio::task::AbortHandle;
 use tokio_postgres::config::{Host, SslMode};
 use tokio_postgres::error::ErrorPosition;
 use tokio_postgres::types::{Format, IsNull, ToSql, Type, to_sql_checked};
-use tokio_postgres::{AsyncMessage, CancelToken, Client, Config, SimpleQueryMessage};
+use tokio_postgres::{AsyncMessage, CancelToken, Client, Config, SimpleQueryMessage, SimpleQueryStream};
 use tokio_postgres_rustls::MakeRustlsConnect;
 use url::Url;
 
@@ -263,7 +263,7 @@ impl Postgres {
         crate::sql::run(self, sql, if confirmed { How::Confirmed } else { How::Show }, limit, on).await
     }
 
-    async fn attempt(&self, sql: &str, how: How, on: impl FnMut(Event) + Send) -> Result<Outcome> {
+    async fn attempt(&self, sql: &str, how: How, mut on: impl FnMut(Event) + Send) -> Result<Outcome> {
         let mut s = self.main.lock().await;
         if s.client.is_closed() {
             let lost = s.transaction != Transaction::None;
@@ -298,31 +298,84 @@ impl Postgres {
         // Even a `select` can write, through a function. In a transaction it
         // runs read only up to a savepoint, so nothing gets by unasked.
         let trial = inside && ask && looks && s.transaction == Transaction::Open;
-        if trial {
-            s.client.batch_execute("savepoint nova_look; set local transaction_read_only = on").await?;
-        }
         let guarded = !inside && !begins && (read_only || ask);
-        if guarded {
-            // Until a first query has run, a transaction may still be switched
-            // to writing. The `select` closes that door.
-            s.client.batch_execute("begin read only; select 1").await?;
-        }
-        let reads = read_only || matches!(word.as_str(), "select" | "table" | "values" | "show" | "explain");
-        let r = match self.runner.go_on() {
-            Ok(()) => self.stream(&s.client, sql, reads && !inside, export, on).await,
+        // Until a first query has run, a transaction may still be switched to
+        // writing. The `select` closes that door.
+        let first = if trial { Some("savepoint nova_look; set local transaction_read_only = on") } else if guarded { Some("begin read only; select 1") } else { None };
+        let reads = read_only || matches!(word.as_str(), "select" | "table" | "values" | "show" | "explain") || word == "with" && !names_a_write(sql);
+        let started = Instant::now();
+        // Every wait for the server is a trip there and back, and far away
+        // that is what a short query takes. So what can be sent without
+        // waiting for an answer goes out together: here, what comes first and
+        // the question about the columns.
+        let columns = match first {
+            Some(first) => {
+                let (ready, columns) = future::join(s.client.batch_execute(first), describe(&s.client, sql)).await;
+                ready?;
+                columns
+            }
+            None => describe(&s.client, sql).await,
+        };
+        // What ends the query's turn follows it the same way. Each is `None`
+        // when it wasn't sent.
+        let (mut committed, mut open) = (None, None);
+        // A cancel of ours that nothing has caught yet.
+        let mut late = false;
+        let r = match columns.and_then(|c| self.runner.go_on().map(|()| c)) {
+            Ok(columns) => {
+                let has_columns = !columns.is_empty();
+                if has_columns {
+                    on(Event::Columns(columns));
+                }
+                // The simple protocol gives every value as PostgreSQL itself writes it.
+                match s.client.simple_query_raw(sql).await {
+                    Ok(rows) => {
+                        let rows = self.stream(&s.client, rows, has_columns, reads && !inside, export, on);
+                        let r = if guarded {
+                            // Committing a transaction that failed rolls it back.
+                            let (r, c) = future::join(rows, s.client.batch_execute("commit")).await;
+                            committed = Some(c);
+                            r
+                        } else if trial {
+                            rows.await
+                        } else {
+                            let (r, o) = future::join(rows, s.client.simple_query(IS_OPEN)).await;
+                            open = Some(o);
+                            r
+                        };
+                        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                        r.map(|(o, uncaught)| {
+                            late = uncaught;
+                            Outcome { elapsed_ms, ..o }
+                        })
+                    }
+                    Err(e) => Err(e.into()),
+                }
+            }
             Err(e) => Err(e),
         };
-        if r.as_ref().is_ok_and(|(_, ended)| *ended) {
-            absorb(&s.client).await;
-        }
-        let r = r.map(|(outcome, _)| outcome);
         if trial {
             s.client.batch_execute("rollback to savepoint nova_look; release savepoint nova_look").await?;
         }
+        // The cancel was meant for the query, but what followed it can be what it stopped.
+        let cancelled = |e: &tokio_postgres::Error| e.code().is_some_and(|c| c.code() == "57014");
         if guarded {
-            s.client.batch_execute(if r.is_ok() { "commit" } else { "rollback" }).await?;
+            if !matches!(committed, Some(Ok(()))) {
+                late &= !committed.is_some_and(|c| c.is_err_and(|e| cancelled(&e)));
+                s.client.batch_execute("rollback").await?;
+            }
         } else {
-            s.transaction = transaction(&s.client).await;
+            s.transaction = match open {
+                Some(Err(e)) if cancelled(&e) => {
+                    late = false;
+                    transaction(&s.client).await
+                }
+                Some(answer) => state(answer),
+                None => transaction(&s.client).await,
+            };
+        }
+        if late {
+            absorb(&s.client).await;
         }
         let notices = std::mem::take(&mut *self.notices.lock().unwrap());
         match r {
@@ -341,28 +394,13 @@ impl Postgres {
         }
     }
 
-    /// The result, and whether the query was ended early for being too long.
-    async fn stream(&self, client: &Client, sql: &str, may_end: bool, all: bool, mut on: impl FnMut(Event) + Send) -> Result<(Outcome, bool)> {
-        let started = Instant::now();
-        // Preparing tells the columns and where they come from. It also makes
-        // sure there's only one statement.
-        let statement = client.prepare(sql).await?;
-        if !statement.params().is_empty() {
-            return Err(SqlError::new(Trouble::Failed, "This query has parameters like $1. Put values in their place."));
-        }
-        let columns: Vec<Column> = statement
-            .columns()
-            .iter()
-            .map(|c| Column { name: c.name().into(), kind: c.type_().name().into(), numeric: numeric(c.type_()), table: c.table_oid(), num: c.column_id() })
-            .collect();
-        if !columns.is_empty() {
-            on(Event::Columns(columns.clone()));
-        }
-        // The simple protocol gives every value as PostgreSQL itself writes it.
-        let stream = client.simple_query_raw(sql).await?;
+    /// Reads what a query sends. Also tells whether it asked the server to end
+    /// the query for being too long without the query noticing: that cancel
+    /// can still arrive.
+    async fn stream(&self, client: &Client, stream: SimpleQueryStream, has_columns: bool, may_end: bool, all: bool, mut on: impl FnMut(Event) + Send) -> Result<(Outcome, bool)> {
         pin_mut!(stream);
         let mut out = Outcome::default();
-        let (mut batch, mut sent, mut bytes, mut ended) = (Vec::new(), 0, 0, false);
+        let (mut batch, mut sent, mut bytes, mut ended, mut noticed) = (Vec::new(), 0, 0, false, false);
         while let Some(message) = stream.next().await {
             match message {
                 Ok(SimpleQueryMessage::Row(row)) => {
@@ -390,9 +428,9 @@ impl Postgres {
                         on(Event::Rows(std::mem::take(&mut batch)));
                     }
                 }
-                Ok(SimpleQueryMessage::CommandComplete(n)) if columns.is_empty() => out.rows = n,
+                Ok(SimpleQueryMessage::CommandComplete(n)) if !has_columns => out.rows = n,
                 Ok(_) => {}
-                Err(e) if ended && e.code().is_some_and(|c| c.code() == "57014") => {}
+                Err(e) if ended && e.code().is_some_and(|c| c.code() == "57014") => noticed = true,
                 Err(e) => return Err(e.into()),
             }
         }
@@ -403,9 +441,8 @@ impl Postgres {
         if out.truncated {
             out.rows = sent as u64;
         }
-        out.has_columns = !columns.is_empty();
-        out.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-        Ok((out, ended))
+        out.has_columns = has_columns;
+        Ok((out, ended && !noticed))
     }
 
     async fn side(&self) -> Result<tokio::sync::MutexGuard<'_, Option<Client>>> {
@@ -500,9 +537,32 @@ impl Postgres {
     }
 }
 
+/// The columns a query returns and where they come from. Preparing it also
+/// makes sure there's only one statement, before any of it runs.
+async fn describe(client: &Client, sql: &str) -> Result<Vec<Column>> {
+    let statement = client.prepare(sql).await?;
+    if !statement.params().is_empty() {
+        return Err(SqlError::new(Trouble::Failed, "This query has parameters like $1. Put values in their place."));
+    }
+    Ok(statement.columns().iter().map(|c| Column { name: c.name().into(), kind: c.type_().name().into(), numeric: numeric(c.type_()), table: c.table_oid(), num: c.column_id() }).collect())
+}
+
+/// Whether a `with` may change something: it names a command that does. A
+/// name or a string that reads like one counts too, which only costs time.
+fn names_a_write(sql: &str) -> bool {
+    sql.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| ["insert", "update", "delete", "merge"].iter().any(|k| w.eq_ignore_ascii_case(k)))
+}
+
 /// Outside a transaction `now()` is the time of the statement itself.
+const IS_OPEN: &str = "select now() is distinct from statement_timestamp()";
+
 async fn transaction(client: &Client) -> Transaction {
-    match client.simple_query("select now() is distinct from statement_timestamp()").await {
+    state(client.simple_query(IS_OPEN).await)
+}
+
+/// What the answer to [`IS_OPEN`] says.
+fn state(answer: std::result::Result<Vec<SimpleQueryMessage>, tokio_postgres::Error>) -> Transaction {
+    match answer {
         Ok(m) => {
             let open = m.iter().any(|m| matches!(m, SimpleQueryMessage::Row(r) if r.get(0) == Some("t")));
             if open { Transaction::Open } else { Transaction::None }
@@ -589,6 +649,16 @@ mod tests {
         assert_eq!(how("postgres://db.example/shop?sslmode=require"), (SslMode::Require, false));
         assert_eq!(how("postgres://[::1]/shop"), (SslMode::Prefer, false));
         assert!(config("postgres://h/db?sslmode=maybe").is_err() && config("postgres://h/db?nonsense=1").is_err());
+    }
+
+    #[test]
+    fn sees_what_a_with_may_write() {
+        for sql in ["with x as (delete from t returning *) select * from x", "with x as (select 1) INSERT into t select * from x", "with x as (select 1) update t set n = 1", "with x as (select 1) merge into t using x on true when matched then do nothing", "with x as (select 'update') select * from x", "with x as (select 1) select * from x -- delete"] {
+            assert!(names_a_write(sql), "{sql}");
+        }
+        for sql in ["with x as (select updated_at, last_update, deleted from t) select * from x", "with inserts as (select 1) select * from inserts", ""] {
+            assert!(!names_a_write(sql), "{sql}");
+        }
     }
 
     #[test]
