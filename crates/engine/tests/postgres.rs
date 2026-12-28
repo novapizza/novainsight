@@ -60,6 +60,49 @@ async fn long_results_end_early_and_leave_the_connection_well() {
 
 #[tokio::test]
 #[ignore = "needs the local test servers"]
+async fn a_cancel_that_comes_late_hits_nothing() {
+    // One row over the limit: the query is done before its cancel arrives.
+    for read_only in [false, true] {
+        let db = Postgres::open(URL, false, read_only).await.unwrap();
+        for _ in 0..20 {
+            let (o, rows) = run(&db, "select * from generate_series(1, 10001)").await.unwrap();
+            assert_eq!((o.truncated, rows.len(), o.transaction), (true, 10_000, Transaction::None));
+            let (o, rows) = run(&db, "select 7").await.unwrap();
+            assert_eq!((first(&rows), o.transaction), ("7", Transaction::None));
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs the local test servers"]
+async fn a_with_ends_early_unless_it_may_write() {
+    let db = Postgres::open(URL, false, false).await.unwrap();
+    run(&db, "drop schema if exists t_with cascade").await.unwrap();
+    run(&db, "create schema t_with").await.unwrap();
+    run(&db, "create table t_with.t (n int)").await.unwrap();
+    // Billions of rows: it only comes back in time when it's ended.
+    let long = "with x as (select a.order_id from order_items a cross join order_items b) select * from x";
+    for read_only in [false, true] {
+        let db = Postgres::open(URL, false, read_only).await.unwrap();
+        for _ in 0..3 {
+            let (o, rows) = run(&db, long).await.unwrap();
+            assert!(o.truncated && rows.len() == 10_000 && o.elapsed_ms < 3000.0, "{o:?}");
+            let (o, rows) = run(&db, "select 7").await.unwrap();
+            assert_eq!((first(&rows), o.transaction), ("7", Transaction::None), "the next query isn't hit");
+        }
+    }
+    // One that writes runs to its end, whatever is shown of it.
+    let (o, rows) = run(&db, "with x as (insert into t_with.t select generate_series(1, 30000) returning n) select * from x").await.unwrap();
+    assert!(o.truncated && rows.len() == 10_000, "{o:?}");
+    assert_eq!(first(&run(&db, "select count(*) from t_with.t").await.unwrap().1), "30000");
+    // So does one that only says so.
+    let (o, rows) = run(&db, "with x as (select 'delete' as word, g from generate_series(1, 30000) g) select * from x").await.unwrap();
+    assert!(o.truncated && rows.len() == 10_000, "{o:?}");
+    run(&db, "drop schema t_with cascade").await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs the local test servers"]
 async fn read_only_cannot_be_talked_around() {
     let admin = Postgres::open(URL, false, false).await.unwrap();
     run(&admin, "drop schema if exists t_ro cascade").await.unwrap();
