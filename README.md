@@ -1,6 +1,6 @@
 # NovaInsight
 
-A desktop client for Redis, PostgreSQL and SQL Server. Redis has three screens: the keyspace map, Keys for viewing and editing, and Doctor for finding and fixing problems. PostgreSQL and SQL Server have Query, for running SQL and following foreign keys.
+A desktop client for Redis, PostgreSQL and SQL Server. Redis has three screens: the keyspace map, Keys for viewing and editing, and Doctor for finding and fixing problems. PostgreSQL and SQL Server have Query, for running SQL and following foreign keys, and a Doctor of their own that only reads.
 
 Tauri 2 with a Rust engine, React 19 and Tailwind 4. The look follows [nova-design](https://github.com/novapizza/nova-design); what differs is in [design/STYLEGUIDE.md](design/STYLEGUIDE.md).
 
@@ -37,11 +37,33 @@ npm run db:wipe      # delete the servers and their data
 | PostgreSQL 17 | `127.0.0.1:15432`, database `shop` | `nova` / `nova-dev` |
 | SQL Server 2022 Developer | `127.0.0.1,11433`, database `Billing` | `sa` / `Nova-dev-2026` |
 
+PostgreSQL starts with `pg_stat_statements` loaded, and SQL Server's seed switches Query Store on for `Billing` and makes it keep every query. Both seeds leave a few things for Doctor to find. If your PostgreSQL is older than that setting, `npm run db:up` makes it again and keeps the data. For SQL Server, `npm run db:seed` is enough.
+
 They listen on this machine only. `db:up` also makes a certificate authority and a server certificate in `dev/tls`, valid for a year and not in Git. PostgreSQL and SQL Server take encrypted and plain connections. To check the certificate, add `?sslrootcert=` with the full path of `dev/tls/ca.crt`, or `?serverCertificate=` with that of `dev/tls/server.crt` on SQL Server. SQL Server Developer edition is licensed for development and testing, not production.
 
 ## Saved connections
 
 They're encrypted in `history.db` in the app's data folder, like history. A `connections.json` from an earlier version is moved there and deleted at the first start. Passwords are in the system's keychain (Credential Manager on Windows, Keychain on Mac, Secret Service on Linux). The interface can set a password but never read one back.
+
+While you work on the app itself, `npm run app` also lists the connections in `dev/connections.local.json`, a file of your own that isn't in Git. Nothing has to be added in the app or kept in the keychain to get back to a server, whatever happens to your saved data:
+
+```json
+[
+  { "name": "dev cache", "address": "rediss://app:password@cache.example:6379/0", "env": "Staging" },
+  { "name": "dev orders", "address": "postgres://app:password@db.example:5432/shop?sslmode=require" }
+]
+```
+
+- An address is what the connection dialog takes, with the password in it. The engine reads the file when the app starts and keeps the passwords to itself, like those from the keychain.
+- `env` is `Local`, `Staging` or `Production`. Left out, it's `Production`, which opens read only.
+- Saved queries and what you were writing go by the name, so renaming one starts it empty.
+- The file is plain text, so keep passwords that matter out of it. A release build doesn't read it.
+
+## Connection status
+
+- Each connection in the list has a mark: a green dot when its server answered, a red warning sign when it didn't, a grey dot while it's being asked. Point at the connection for the server's version, how long it took and when, or for why it can't connect.
+- A check connects, signs in, asks the server for its version and leaves again. It reads nothing of yours, and gives up after 10 seconds.
+- Connections are checked when the app starts and when you save one. Never again by themselves: a wrong password tried over and over can lock an account. The arrows beside "Connections" check them all again.
 
 ## How editing works
 
@@ -54,12 +76,34 @@ They're encrypted in `history.db` in the app's data folder, like history. A `con
 - Production connections open read only. The engine enforces it, not just the interface. An address that isn't this computer counts as production unless you pick something else.
 - Keys over 4 MB can be edited, but not watched, deleted or restored here.
 
-## What Doctor does
+## What Doctor does on Redis
 
 - A check only reads. Up to 200,000 keys it measures every one, above that a sample, so a single huge key can be missed.
 - It looks for keys that never expire but are unused for 30 days or have a throwaway name (`cache`, `session`, …), keys over 1 MB, commands slower than 10 ms in the last day's slow log, hot keys (LFU memory policies only), and failed saves, memory limits and fragmentation.
 - The one fix it runs itself sets an expiry, and needs Redis 7. Redis deletes those keys when the time is up. Until then it can be undone, also after a restart: the fix is kept encrypted in `history.db`. Undo leaves expiries set by others alone.
 - For everything else it shows the commands and advice.
+
+## What Doctor does on PostgreSQL
+
+- A check only reads, and only PostgreSQL's own catalogs and statistics, never your tables. It runs on a connection of its own that is read only, so it doesn't matter what the Query screen is doing. Each of its nine questions is stopped after 15 seconds, and one that waits two seconds for a lock gives up.
+- It looks for what can stop the server: transaction IDs past a billion, connections 90% used, a sequence 75% through its numbers or its column's, a replication slot nobody reads that holds back over 1 GB, transactions open for over 5 minutes and sessions that wait over 30 seconds for a lock.
+- Then for what there is to win: indexes nobody reads, indexes that exist twice, indexes left half built, foreign keys without an index on tables of 10,000 rows or more, tables where a fifth of the rows are dead, and queries that take over 100 ms on average, from `pg_stat_statements`.
+- And for autovacuum that is switched off, for the server or for a table.
+- An index only counts as unused when the statistics are at least 7 days old, and never on a replica, which counts only its own reads. An index that keeps values unique, or that a constraint needs, is never called unused.
+- Sizes are the catalog's, as of the last vacuum or analyze. Small things are left out: an index under 1% of the database, with 1 MB as the least and 100 MB as the most it asks for.
+- A check this user may not run, or that takes too long, is listed under "What this check can't tell" and the others go on. Without the `pg_read_all_stats` role a user sees only its own sessions and statements.
+- It changes nothing. Each finding comes with the SQL and advice, and "Open in Query" puts that SQL in the editor without running it.
+
+## What Doctor does on SQL Server
+
+- The same screen, and the same rules: it only reads SQL Server's catalog and management views, never your tables, on a connection of its own. That connection reads uncommitted data, waits two seconds for a lock at most and is the one to lose a deadlock. Each of its ten questions is stopped after 15 seconds.
+- It looks for what can stop the database: a log over 80% full that can't be cleared, with the server's reason why; a database that keeps its whole log and has had no log backup for a day; an identity column 75% through its type; and long transactions and waits for a lock, as on PostgreSQL. A session's transaction counts from when it began, also when the session sleeps.
+- Then for what there is to win: indexes nobody reads, indexes that exist twice, foreign keys without an index on tables of 10,000 rows or more, up to five indexes SQL Server itself asks for (wanted by 100 queries or more, for half their cost or more), and queries that take over 100 ms on average, from Query Store over the last 24 hours.
+- And for settings that hurt: a database that shrinks or closes itself, and foreign keys that are on but not trusted.
+- How indexes are used is counted from the server's last start, so an index only counts as unused when that was at least 7 days ago, and never on a read-only secondary. The index a table is stored in is never listed.
+- Log backups are looked up in `msdb`, and only once there has been a full backup: before that SQL Server clears the log itself. Azure SQL Database backs itself up and isn't asked.
+- The log's size, sessions, index use and the indexes the server asks for need `VIEW SERVER STATE`, and Query Store needs `VIEW DATABASE STATE`. Without them those are listed under "What this check can't tell", and so are slow queries when Query Store is off. A user sees only the tables it has rights on, here as everywhere in SQL Server, so indexes and foreign keys of other tables are passed over without a word.
+- Not checked: fragmentation, statistics that are out of date, and anything about the server as a whole, like memory or tempdb.
 
 ## Finding things
 

@@ -86,3 +86,23 @@ async fn sql_server_has_the_shop() {
     assert_eq!(counts[..2], [212_000, 530_000]);
     assert!(counts[2] > 0, "accented text should survive the seed");
 }
+
+#[tokio::test]
+#[ignore = "needs the local test servers"]
+async fn every_server_says_what_it_is() {
+    use nova_engine::status::reach;
+    for (address, name) in [
+        ("redis://127.0.0.1:16379/0", "Redis "),
+        ("postgres://nova:nova-dev@127.0.0.1:15432/shop", "PostgreSQL "),
+        ("sqlserver://sa:Nova-dev-2026@127.0.0.1:11433/Billing?trustServerCertificate=true", "SQL Server "),
+    ] {
+        let r = reach(address).await.unwrap_or_else(|e| panic!("{address}: {e}"));
+        let version = r.server.strip_prefix(name).unwrap_or_else(|| panic!("{address}: {}", r.server));
+        assert!(version.starts_with(|c: char| c.is_ascii_digit()) && !version.contains(' '), "{}", r.server);
+    }
+    // The server is there, but not for this password.
+    for address in ["postgres://nova:wrong@127.0.0.1:15432/shop", "sqlserver://sa:wrong@127.0.0.1:11433/Billing?trustServerCertificate=true"] {
+        let e = reach(address).await.unwrap_err();
+        assert!(!e.contains("wrong"), "{e}");
+    }
+}

@@ -45,7 +45,7 @@ export interface Job<T> {
   stop: () => void;
 }
 
-type Tell = (p: Progress) => void;
+export type Tell = (p: Progress) => void;
 
 interface DoctorApi {
   checkUp(id: number, tell: Tell): Job<Checkup | null>;
@@ -55,7 +55,7 @@ interface DoctorApi {
 }
 
 let runs = Date.now();
-function start<T>(command: string, args: Record<string, unknown>, tell: Tell): Job<T> {
+export function start<T>(command: string, args: Record<string, unknown>, tell: Tell): Job<T> {
   const run = ++runs;
   const onProgress = new Channel<Progress>();
   onProgress.onmessage = tell;
@@ -112,7 +112,7 @@ export const doctorApi = usesMock ? mock() : engine;
 
 export interface Words {
   title: string;
-  /** The key, prefix or command it's about. */
+  /** The key, prefix, table or statement it's about. */
   target: string;
   /** What it costs, at the end of the row. */
   cost: string;
@@ -157,12 +157,14 @@ export const pathText = (path: string[]) => `${path.join(":")}:*`;
 export const staleOnly = (f: Finding) => f.kind === "neverExpires" && !f.passing;
 export const freeable = (findings: Finding[]) => findings.reduce((sum, f) => sum + (f.kind === "neverExpires" ? f.staleBytes : 0), 0);
 
+/** Bars as long as their numbers, the biggest filling the row. */
+export function bars(title: string, rows: [string, number, string][]): NonNullable<Words["bars"]> {
+  const max = Math.max(...rows.map((r) => r[1]), 1e-9);
+  return { title, rows: rows.map(([label, n, value]) => ({ label, share: n / max, value })) };
+}
+
 export function words(f: Finding): Words {
   const none = { bars: null, commands: "", advice: "" };
-  const bars = (title: string, rows: [string, number, string][]) => {
-    const max = Math.max(...rows.map((r) => r[1]), 1e-9);
-    return { title, rows: rows.map(([label, n, value]) => ({ label, share: n / max, value })) };
-  };
   switch (f.kind) {
     case "saveFailed":
       return { ...none, title: "The last save to disk failed", target: "Background save", cost: "Data at risk", why: "Redis couldn’t write its data to disk. If it restarts now, everything since the last good save is lost.", commands: "INFO persistence\nBGSAVE", advice: "Check that the disk isn’t full and that Redis may write to its folder. The Redis log says why it failed. Then run BGSAVE." };

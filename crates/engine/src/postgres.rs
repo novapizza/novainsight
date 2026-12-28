@@ -213,21 +213,41 @@ async fn absorb(client: &Client) {
     let _ = client.batch_execute("select pg_sleep(0.05)").await;
 }
 
+/// Connects for the first time, which is when an address or a certificate turns out wrong.
+async fn dial(address: &str, notices: Notices) -> Result<(Config, MakeRustlsConnect, Client, AbortHandle)> {
+    let failed = |e: String| SqlError::new(Trouble::Failed, e);
+    let (config, Tls { verify, root }) = config(address).map_err(|e| failed(format!("This address can’t be used: {e}.")))?;
+    let tls = MakeRustlsConnect::new(crate::tls::client(verify, root.as_deref()).map_err(failed)?);
+    let (client, task) = connect(&config, &tls, notices).await.map_err(|mut e| {
+        if verify && e.message.starts_with("error performing TLS handshake") {
+            e.help = Some(match &root {
+                None => "If this server has no certificate your computer trusts, add ?sslrootcert= and the path of its CA certificate to the address. Or add ?sslmode=require: the connection is then encrypted, but nobody checks that it’s the right server.".into(),
+                Some(path) => format!("The server’s certificate has to come from an authority in {path} or one your computer trusts, and name the host in the address."),
+            });
+        }
+        e
+    })?;
+    Ok((config, tls, client, task))
+}
+
+/// A connection that belongs to nobody else, for Doctor. Ending `task` closes it.
+pub(crate) async fn alone(address: &str) -> Result<(Client, AbortHandle, MakeRustlsConnect)> {
+    let (_, tls, client, task) = dial(address, Notices::default()).await?;
+    Ok((client, task, tls))
+}
+
+/// Signs in, asks which version the server is, and leaves again.
+pub(crate) async fn version(address: &str) -> Result<String> {
+    let (client, task, _) = alone(address).await?;
+    let row = client.query_one("select split_part(current_setting('server_version'), ' ', 1)", &[]).await;
+    task.abort();
+    Ok(row?.get(0))
+}
+
 impl Postgres {
     pub async fn open(address: &str, production: bool, read_only: bool) -> Result<Self> {
-        let failed = |e: String| SqlError::new(Trouble::Failed, e);
-        let (config, Tls { verify, root }) = config(address).map_err(|e| failed(format!("This address can’t be used: {e}.")))?;
-        let tls = MakeRustlsConnect::new(crate::tls::client(verify, root.as_deref()).map_err(failed)?);
         let notices = Notices::default();
-        let (client, task) = connect(&config, &tls, notices.clone()).await.map_err(|mut e| {
-            if verify && e.message.starts_with("error performing TLS handshake") {
-                e.help = Some(match &root {
-                    None => "If this server has no certificate your computer trusts, add ?sslrootcert= and the path of its CA certificate to the address. Or add ?sslmode=require: the connection is then encrypted, but nobody checks that it’s the right server.".into(),
-                    Some(path) => format!("The server’s certificate has to come from an authority in {path} or one your computer trusts, and name the host in the address."),
-                });
-            }
-            e
-        })?;
+        let (config, tls, client, task) = dial(address, notices.clone()).await?;
         Ok(Self {
             name: name_of(&config),
             cancel: client.cancel_token().into(),

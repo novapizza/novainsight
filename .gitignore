@@ -4,3 +4,4 @@ target/
 src-tauri/gen/
 *.log
 dev/tls/
+dev/connections.local.json

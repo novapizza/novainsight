@@ -4,9 +4,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nova_engine::doctor::{Checkup, Fix, Progress};
+use nova_engine::sql_doctor::SqlCheckup;
 use tauri::State;
 use tauri::ipc::Channel;
 
+use crate::connections::Book;
 use crate::keys::Keys;
 
 type Result<T> = std::result::Result<T, String>;
@@ -63,4 +65,14 @@ pub async fn undo_expire(id: u32, run: u64, fix: i64, on_progress: Channel<Progr
     let r = keys.server(id)?.undo_expire(&keys.store, fix, &jobs.flag(run), tell(on_progress)).await;
     jobs.end(run);
     r.map_err(|e| e.to_string())
+}
+
+/// Checks a PostgreSQL database on a connection of its own, which closes when
+/// it's done. Null when it was stopped.
+#[tauri::command]
+pub async fn sql_check_up(url: String, run: u64, on_progress: Channel<Progress>, book: State<'_, Book>, jobs: State<'_, Jobs>) -> Result<Option<SqlCheckup>> {
+    let (address, _) = book.resolve(&url)?;
+    let r = nova_engine::sql_doctor::check_up(&address, &jobs.flag(run), tell(on_progress)).await;
+    jobs.end(run);
+    r.map_err(|e| e.help.map_or(e.message.clone(), |h| format!("{} {h}", e.message)))
 }

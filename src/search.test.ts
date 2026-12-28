@@ -20,7 +20,8 @@ test("puts the best match first", () => {
   expect(found("items billing")).toEqual(["public.order_items Table"]);
   expect(found("orders shop-orders").slice(0, 1)).toEqual(["orders Table"]);
   expect(found("shop-orders")[0]).toBe("Open shop-orders Command");
-  expect(found("CHECKUP")).toEqual(["Run a checkup Command"]);
+  expect(found("CHECKUP")).toEqual(["Run a checkup Command", "Run a checkup Command", "Run a checkup Command"]);
+  expect(commandItems([pg, ms, redis]).filter((i) => i.name === "Run a checkup").map((i) => i.detail)).toEqual(["shop-orders", "shop-billing", "shop-cache"]);
   expect(found("zzz")).toEqual([]);
   expect(found("").length).toBe(all.length);
 });

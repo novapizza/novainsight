@@ -48,6 +48,8 @@ function Running() {
 
 interface Props {
   connection: Connection;
+  /** Kept in the background while Doctor is in front: what runs goes on, and what's written stays. */
+  hidden?: boolean;
   wish: Wish | null;
   /** Where in the sidebar the tables go. */
   sidebar: HTMLElement | null;
@@ -61,7 +63,7 @@ interface Props {
 
 const asError = (e: unknown): SqlError => (typeof e === "object" && e && "message" in e ? { help: null, position: null, transaction: "none", kind: "failed", ...(e as { message: string }) } : { kind: "failed", message: String(e), help: null, position: null, transaction: "none" });
 
-export function Query({ connection, wish, sidebar, onTransaction, queries, onQueries, inMemory, say }: Props) {
+export function Query({ connection, hidden = false, wish, sidebar, onTransaction, queries, onQueries, inMemory, say }: Props) {
   const production = connection.env === "Production";
   const [db, setDb] = useState<Server | null>(null);
   const [schema, setSchema] = useState<Schema | null>(null);
@@ -144,12 +146,14 @@ export function Query({ connection, wish, sidebar, onTransaction, queries, onQue
   };
   const latestSave = useRef(save);
   useEffect(() => void (latestSave.current = save));
+  const inFront = useRef(!hidden);
+  useEffect(() => void (inFront.current = !hidden));
   useEffect(() => {
     const on = (e: KeyboardEvent) => {
       if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey || e.key.toLowerCase() !== "s") return;
       // The web view would save the page.
       e.preventDefault();
-      if (!document.querySelector("dialog[open]")) latestSave.current();
+      if (inFront.current && !document.querySelector("dialog[open]")) latestSave.current();
     };
     window.addEventListener("keydown", on);
     return () => window.removeEventListener("keydown", on);
@@ -291,7 +295,7 @@ export function Query({ connection, wish, sidebar, onTransaction, queries, onQue
 
   const groups = [...new Set(schema?.tables.map((t) => t.schema))];
   return (
-    <main className="flex min-w-0 flex-1 flex-col bg-content">
+    <main hidden={hidden} className={hidden ? "" : "flex min-w-0 flex-1 flex-col bg-content"}>
       {sidebar && createPortal(
         <>
           {mine.length > 0 && (

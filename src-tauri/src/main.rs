@@ -26,7 +26,7 @@ fn main() {
             let (store, kept) = past::open(&dir, &vault::Keychain(SERVICE));
             let store = Arc::new(store);
             app.manage(queries::Queries(store.clone()));
-            app.manage(connections::Book::new(store.clone(), kept.in_memory, dir.join("connections.json"), Box::new(vault::Keychain(SERVICE))));
+            app.manage(connections::Book::new(store.clone(), kept.in_memory, dir.join("connections.json"), Box::new(vault::Keychain(SERVICE))).with_own(connections::own()));
             app.manage(keys::Keys::new(store, kept));
             app.manage(map::Running::default());
             app.manage(doctor::Jobs::default());
@@ -55,6 +55,7 @@ fn main() {
             doctor::expire_under,
             doctor::undo_expire,
             doctor::stop_job,
+            doctor::sql_check_up,
             sql::sql_open,
             sql::sql_close,
             sql::sql_set_read_only,
@@ -72,6 +73,8 @@ fn main() {
             settings::settings,
             settings::save_settings,
             connections::connections,
+            connections::own_connections,
+            connections::connection_status,
             connections::save_connection,
             connections::address_safety,
             connections::pick_certificate,
