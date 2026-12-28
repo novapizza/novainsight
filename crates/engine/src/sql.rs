@@ -359,6 +359,8 @@ pub(crate) fn cut(v: &str, any: &mut bool) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use super::*;
 
     /// A server that sends without end and never listens.
@@ -366,7 +368,19 @@ mod tests {
     struct Deaf {
         runner: Runner,
         sends: usize,
+        /// Bytes a running `attempt` holds.
+        held: AtomicUsize,
         abandoned: AtomicBool,
+    }
+
+    /// What `attempt` has read so far. It takes itself off the count when it's
+    /// freed, so a test sees that without asking the system.
+    struct Kept<'a>(Vec<Vec<u8>>, &'a AtomicUsize);
+
+    impl Drop for Kept<'_> {
+        fn drop(&mut self) {
+            self.1.fetch_sub(self.0.iter().map(Vec::len).sum(), Ordering::Relaxed);
+        }
     }
 
     impl Engine for Deaf {
@@ -375,9 +389,10 @@ mod tests {
         }
 
         async fn attempt(&self, _: &str, _: How, _: impl FnMut(Event) + Send) -> Result<Outcome> {
-            let mut kept = Vec::new();
+            let mut kept = Kept(Vec::new(), &self.held);
             loop {
-                kept.push(vec![1u8; self.sends]);
+                kept.0.push(vec![1u8; self.sends]);
+                self.held.fetch_add(self.sends, Ordering::Relaxed);
                 sleep(Duration::from_millis(20)).await;
             }
         }
@@ -393,11 +408,12 @@ mod tests {
     #[tokio::test]
     async fn ends_whatever_the_server_does() {
         let db = Deaf { sends: 16 << 20, ..Deaf::default() };
-        let before = memory();
         let e = run(&db, "", How::Show, Duration::from_secs(30), |_| {}).await.unwrap_err();
         assert_eq!(e.kind, Trouble::TooBig);
         assert!(db.abandoned.load(Ordering::Relaxed));
-        assert!(memory() < before + (64 << 20), "it's given back");
+        // Counted here, not measured: macOS keeps freed memory for the next
+        // use, so the system's number stays up.
+        assert_eq!(db.held.load(Ordering::Relaxed), 0, "it's let go");
 
         tokio::time::pause();
         let db = Deaf::default();
