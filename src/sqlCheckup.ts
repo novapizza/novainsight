@@ -64,11 +64,12 @@ export interface SqlCheckup {
 }
 
 interface SqlDoctorApi {
-  /** Checks on a connection of its own. Null when it was stopped. */
-  checkUp(url: string, tell: Tell): Job<SqlCheckup | null>;
+  /** Checks on a connection of its own, in `database` when it's another than the
+   *  address names. Null when it was stopped. */
+  checkUp(url: string, database: string | null, tell: Tell): Job<SqlCheckup | null>;
 }
 
-const engine: SqlDoctorApi = { checkUp: (url, tell) => start("sql_check_up", { url }, tell) };
+const engine: SqlDoctorApi = { checkUp: (url, database, tell) => start("sql_check_up", { url, database }, tell) };
 
 const DAY = 86_400_000;
 
@@ -113,7 +114,7 @@ function mock(): SqlDoctorApi {
     ],
   });
   return {
-    checkUp(url, tell) {
+    checkUp(url, _database, tell) {
       let stop = false;
       const result = (async () => {
         const total = url.includes("billing") ? 10 : 9;

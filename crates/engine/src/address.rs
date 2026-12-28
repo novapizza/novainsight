@@ -104,6 +104,27 @@ pub fn join(url: &str, password: Option<&str>) -> Result<String, KeyError> {
     Ok(url.into())
 }
 
+/// The same server, signed in to another database.
+pub fn in_database(url: &str, database: &str) -> Result<String, KeyError> {
+    if !is_postgres(url) && !is_sql_server(url) {
+        return Err(KeyError::Address);
+    }
+    let mut to = Url::parse(url).map_err(|_| KeyError::Address)?;
+    let path = format!("/{}", utf8_percent_encode(database, NON_ALPHANUMERIC));
+    to.set_path(&path);
+    // A name like `..` means something else in a path. Better no database than another one.
+    if to.path() != path {
+        return Err(KeyError::Address);
+    }
+    // As a parameter it would win over the path. The others stay as they were written.
+    if is_postgres(url) && to.query_pairs().any(|(k, _)| k == "dbname") {
+        let rest: Vec<&str> = to.query().unwrap_or_default().split('&').filter(|p| url::form_urlencoded::parse(p.as_bytes()).all(|(k, _)| k != "dbname")).collect();
+        let rest = rest.join("&");
+        to.set_query((!rest.is_empty()).then_some(&rest));
+    }
+    Ok(to.into())
+}
+
 /// How far the way to a server can be trusted.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -235,6 +256,28 @@ mod tests {
         assert_eq!((a.url.as_str(), a.password.as_deref()), ("sqlserver://sa@db.example/Billing", Some("x/y")));
         assert!(!same_server("sqlserver://sa@db.example/Billing", "sqlserver://sa@db.example/Billing?trustServerCertificate=true"));
         assert!(split("sqlserver://sa@db.example/Billing?encrypt=maybe").is_err() && split("sqlserver://sa@db.example/Billing?wat=1").is_err());
+    }
+
+    #[test]
+    fn goes_to_another_database_on_the_same_server() {
+        let names = ["postgres", "My Shop", "a/b", "/a/", "a?b=c", "a#b", "100%", "%2F", "a+b&c", "a.b", "a\\b", "đơn hàng", "\"x\";"];
+        for name in names {
+            for url in ["postgres://ada:p%40ss@db.example:5433/shop?sslmode=require&application_name=x", "postgres://ada:p%40ss@db.example:5433?dbname=shop&sslmode=require&application_name=x", "postgresql:///shop?host=db.example&port=5433&user=ada&password=p%40ss&application_name=x"] {
+                let (c, _) = crate::postgres::config(&in_database(url, name).unwrap()).unwrap();
+                assert_eq!((c.get_dbname(), c.get_user(), c.get_password(), c.get_ports(), c.get_application_name()), (Some(name), Some("ada"), Some(b"p@ss".as_slice()), [5433].as_slice(), Some("x")), "{url}");
+            }
+            for path in ["", "/", "/Billing"] {
+                let url = |path: &str| format!("sqlserver://sa:x%2Fy@db.example:1444{path}?trustServerCertificate=true");
+                let to = in_database(&url(path), name).unwrap();
+                assert!(format!("{:?}", crate::sqlserver::target(&to).unwrap()).contains(&format!("database: {name:?},")), "{to}");
+                assert!(same_server(&to, &url("/x")), "{to}");
+            }
+        }
+        assert_eq!(in_database("postgres://ada@h/shop?dbname=a&sslmode=require&d%62name=b", "x").unwrap(), "postgres://ada@h/x?sslmode=require");
+        assert_eq!(in_database("postgres://ada@h/shop?dbname=a", "x").unwrap(), "postgres://ada@h/x");
+        for (url, name) in [("redis://h:1/0", "1"), ("https://example.com", "x"), ("half", "x"), ("postgres://ada@h/shop", "..")] {
+            assert!(matches!(in_database(url, name), Err(KeyError::Address)), "{url} {name}");
+        }
     }
 
     #[test]

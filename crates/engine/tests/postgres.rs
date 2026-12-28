@@ -2,6 +2,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use nova_engine::address::in_database;
 use nova_engine::postgres::{Event, LookUp, Outcome, Postgres, Row, SqlError, Transaction, Trouble};
 
 const URL: &str = "postgres://nova:nova-dev@127.0.0.1:15432/shop";
@@ -223,4 +224,86 @@ async fn says_why_it_cannot_connect() {
     assert!(message("postgres://nova:wrong@127.0.0.1:15432/shop").await.contains("password authentication failed"));
     assert!(message("postgres://nova:nova-dev@127.0.0.1:15432/nope").await.contains("does not exist"));
     assert!(message("postgres://nova:nova-dev@127.0.0.1:15432/shop?sslmode=verify-full").await.contains("TLS"));
+}
+
+#[tokio::test]
+#[ignore = "needs the local test servers"]
+async fn names_schemas_without_tables_and_the_servers_own() {
+    let db = Postgres::open(URL, false, false).await.unwrap();
+    run(&db, "drop schema if exists t_empty cascade").await.unwrap();
+    run(&db, "create schema t_empty").await.unwrap();
+    let s = db.schema().await.unwrap();
+    run(&db, "drop schema t_empty").await.unwrap();
+    assert_eq!(s.database, "shop");
+    let system = |name: &str| s.schemas.iter().find(|n| n.name == name).map(|n| n.system);
+    assert_eq!((system("t_empty"), system("public"), system("pg_catalog"), system("information_schema"), system("pg_toast")), (Some(false), Some(false), Some(true), Some(true), None));
+    let order: Vec<(bool, &str)> = s.schemas.iter().map(|n| (n.system, n.name.as_str())).collect();
+    assert!(order.is_sorted(), "{order:?}");
+    assert!(s.tables.iter().all(|t| system(&t.schema) == Some(false)), "the catalogs stay out of the list");
+}
+
+#[tokio::test]
+#[ignore = "needs the local test servers"]
+async fn reads_the_tables_of_one_schema() {
+    let db = Postgres::open(URL, false, false).await.unwrap();
+    run(&db, "drop schema if exists \"t_One's\" cascade").await.unwrap();
+    run(&db, "create schema \"t_One's\"").await.unwrap();
+    run(&db, "create table \"t_One's\".parted (n int, at date, primary key (at, n)) partition by range (at)").await.unwrap();
+    run(&db, "create table \"t_One's\".part partition of \"t_One's\".parted default").await.unwrap();
+    run(&db, "create materialized view \"t_One's\".seen as select 1.5::numeric(5,2) as n").await.unwrap();
+    let s = db.schema().await.unwrap();
+    for schema in ["t_One's", "public"] {
+        let whole: Vec<_> = s.tables.iter().filter(|t| t.schema == schema).collect();
+        assert!(!whole.is_empty());
+        assert_eq!(format!("{whole:?}"), format!("{:?}", db.tables_in(schema).await.unwrap().iter().collect::<Vec<_>>()));
+    }
+    run(&db, "drop schema \"t_One's\" cascade").await.unwrap();
+    assert!(db.tables_in("t_One's").await.unwrap().is_empty() && db.tables_in("' or true --").await.unwrap().is_empty());
+
+    let catalog = db.tables_in("pg_catalog").await.unwrap();
+    let class = catalog.iter().find(|t| t.name == "pg_class").unwrap();
+    let num = |name: &str| class.columns.iter().find(|c| c.name == name).unwrap().num;
+    assert_eq!((class.kind, catalog.iter().find(|t| t.name == "pg_tables").unwrap().kind), ("table", "view"));
+    // Both what was just read and what was known before can be looked in.
+    let look = LookUp { table: class.id, columns: vec![num("relname")], values: vec!["orders".into()], limit: 5 };
+    assert!(!db.look_up(&look).await.unwrap().is_empty());
+    let orders = s.tables.iter().find(|t| t.schema == "public" && t.name == "orders").unwrap();
+    assert_eq!(db.look_up(&LookUp { table: orders.id, columns: vec![orders.key[0]], values: vec!["90412".into()], limit: 5 }).await.unwrap().len(), 1);
+    assert_eq!(db.names(orders.id, 1, 1, vec!["90412".into()]).await.unwrap().len(), 1);
+    assert!(!db.tables_in("information_schema").await.unwrap().is_empty());
+    assert!(db.schema().await.unwrap().tables.iter().all(|t| t.schema != "pg_catalog"));
+}
+
+#[tokio::test]
+#[ignore = "needs the local test servers"]
+async fn lists_databases_and_opens_another() {
+    let db = Postgres::open(URL, false, true).await.unwrap();
+    let all = db.databases().await.unwrap();
+    let of = |name: &str| all.iter().find(|d| d.name == name).map(|d| (d.current, d.open, d.system));
+    assert_eq!((of("shop"), of("postgres"), of("template0")), (Some((true, true, false)), Some((false, true, false)), None));
+
+    let other = Postgres::open(&in_database(URL, "postgres").unwrap(), false, true).await.unwrap();
+    let s = other.schema().await.unwrap();
+    assert_eq!((s.database.as_str(), other.name.as_str()), ("postgres", "127.0.0.1:15432/postgres"));
+    assert!(s.schemas.iter().any(|n| n.name == "public" && !n.system), "{:?}", s.schemas);
+    assert_eq!(other.databases().await.unwrap().iter().filter(|d| d.current).map(|d| d.name.as_str()).collect::<Vec<_>>(), ["postgres"]);
+}
+
+/// What a table's tab relies on: it runs on a connection of its own. The server
+/// says where columns come from, but rows can only be followed once the tables were read.
+#[tokio::test]
+#[ignore = "needs the local test servers"]
+async fn a_second_connection_follows_rows_once_it_read_the_tables() {
+    let first = Postgres::open(URL, false, false).await.unwrap();
+    let known = first.schema().await.unwrap();
+    let orders = known.tables.iter().find(|t| t.schema == "public" && t.name == "orders").unwrap();
+    let second = Postgres::open(URL, false, true).await.unwrap();
+    let mut columns = Vec::new();
+    second.run("select * from orders limit 3", false, LIMIT, |e| if let Event::Columns(c) = e { columns = c }).await.unwrap();
+    assert_eq!((columns[0].table, columns[1].num), (Some(orders.id), Some(2)));
+    let look = LookUp { table: orders.id, columns: vec![1], values: vec!["90412".into()], limit: 5 };
+    assert!(second.look_up(&look).await.is_err(), "nothing is known yet");
+    second.schema().await.unwrap();
+    assert_eq!(second.look_up(&look).await.unwrap().len(), 1);
+    assert_eq!(second.names(orders.id, 1, 1, vec!["90412".into()]).await.unwrap().len(), 1);
 }

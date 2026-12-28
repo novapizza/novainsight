@@ -1,5 +1,5 @@
 import { ChevronLeft, Moon, Pencil, Plus, RefreshCw, Search, Settings as Gear, Sun, TriangleAlert } from "lucide-react";
-import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
+import { Fragment, type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import { type Connection, keysApi, type KeyNode, localServers, scanMap, type Server, type Snapshot } from "./api";
 import { dominant, LEGEND, type Mode, typeLabel } from "./colours";
 import { asConnection, connectionsApi, ownConnection, type Saved } from "./connections";
@@ -20,6 +20,7 @@ import { type Settings, settingsApi } from "./settings";
 import { SettingsDialog } from "./SettingsDialog";
 import { SqlDoctor } from "./SqlDoctor";
 import { StatusMark, statusText, useStatus } from "./status";
+import { firstDatabase } from "./branches";
 
 const jumpKey = /mac/i.test(navigator.userAgent) ? "⌘K" : "Ctrl K";
 
@@ -112,6 +113,8 @@ export function App() {
   /** The same for a SQL connection, which has Query in place of the map and the keys. */
   const [sqlScreen, setSqlScreen] = useState<"query" | "doctor">("query");
   const [examinedSql, setExaminedSql] = useState<string | null>(null);
+  /** Another database on the open connection's server than its address names. */
+  const [database, setDatabase] = useState<string | null>(null);
   const [saved, setSaved] = useState<Connection[]>([]);
   /** From the developer's own file, in builds made for development. */
   const [own, setOwn] = useState<Connection[]>([]);
@@ -140,7 +143,7 @@ export function App() {
   const sql = current && current.engine !== "redis" ? current : null;
   const sqlDoctor = sql !== null && sqlScreen === "doctor";
   /** One Doctor for each time a connection is opened, like its Query screen. */
-  const sqlKey = sql ? `${sql.url} ${run}` : null;
+  const sqlKey = sql ? JSON.stringify([sql.url, database, run]) : null;
   const closeMessage = useCallback(() => setMessage(null), []);
 
   useEffect(() => {
@@ -225,6 +228,7 @@ export function App() {
     // Leaving closes the connection, and the transaction with it.
     if (inTransaction && !sure) return c === current ? then?.() : setLeaving({ to: c, then });
     if (c !== current) {
+      setDatabase(null);
       setSearch("");
       setOpenKey(null);
       // An Undo left on screen would reach for the connection just closed.
@@ -238,6 +242,13 @@ export function App() {
     setRun((n) => n + 1);
     then?.();
   };
+  /** The same connection in another database. Like leaving, it closes what's open. */
+  const pickDatabase = (name: string | null) => {
+    if (!current || name === database) return;
+    if (inTransaction) return setLeaving({ to: current, then: () => setDatabase(name) });
+    setMessage(null);
+    setDatabase(name);
+  };
   /** Something for the Query screen to open, which then has to be the one in front. */
   const write = (wish: Omit<Wish, "n">) => {
     setSqlScreen("query");
@@ -248,15 +259,17 @@ export function App() {
     setJumping(false);
     if (!("connection" in t)) return t.to === "add" ? setEditing("new") : t.to === "settings" ? void openSettings() : setLight(!light);
     const then = () => {
-      if (t.to === "table") write({ url: t.connection.url, table: t.table });
+      // The tables Jump knows are those of the database the address leads to.
+      if (t.to === "table") setDatabase(null), write({ url: t.connection.url, table: t.table });
       else if (t.to === "query") write({ url: t.connection.url, ...(t.saved ? { saved: t.saved } : { sql: t.sql }) });
       else if (t.to === "key") browse(t.key, t.key);
       else if (t.to === "doctor" && t.connection.engine !== "redis") setSqlScreen("doctor");
       else if (t.to !== "connection") setScreen(t.to);
     };
     // What's open already stays as it is.
-    if (t.connection === current) then();
-    else open(t.connection, false, then);
+    if (t.connection !== current) open(t.connection, false, then);
+    else if (t.to === "table" && database !== null && inTransaction) setLeaving({ to: t.connection, then });
+    else then();
   };
   const onSaved = (s: Saved) => {
     const c = asConnection(s);
@@ -307,7 +320,7 @@ export function App() {
         </button>
       </header>
       <div className="flex min-h-0 flex-1">
-        <nav className="flex w-54 shrink-0 flex-col gap-1 overflow-auto border-r border-line bg-toolbar p-2.5">
+        <nav className="flex w-60 shrink-0 flex-col gap-1 overflow-auto border-r border-line bg-toolbar p-2.5">
           <div className="flex shrink-0 items-center pl-2.5">
             <h2 className="mr-auto py-1 font-semibold text-fg">Connections</h2>
             <button aria-label="Check connections again" title="Check connections again" disabled={checking} onClick={() => check(servers)} className="flex size-6 items-center justify-center rounded-md enabled:hover:text-fg disabled:text-fg-disabled">
@@ -315,7 +328,8 @@ export function App() {
             </button>
           </div>
           {servers.map((c) => (
-            <div key={c.url} title={statusText(status[c.url])} className="group relative shrink-0">
+            <Fragment key={c.url}>
+            <div title={statusText(status[c.url])} className="group relative shrink-0">
               <button aria-current={c === current} onClick={() => open(c)} className={`${ROW} h-10 ${c.saved ? "pr-9!" : ""} ${c === current ? "bg-accent text-on-accent" : "hover:bg-toolbar-hover"}`}>
               <StatusMark status={status[c.url]} selected={c === current} />
               <span className="min-w-0">
@@ -330,9 +344,11 @@ export function App() {
                 </button>
               )}
             </div>
+            {/* What the open connection holds goes under it, a step in. */}
+            {c === current && sql && <div ref={setSidebar} hidden={sqlDoctor} className={sqlDoctor ? "" : "ml-[13px] flex shrink-0 flex-col border-l border-line pl-1"} />}
+            </Fragment>
           ))}
           <button className={`${BUTTON} mt-2`} onClick={() => setEditing("new")}><Plus size={16} /> Add connection</button>
-          {sql && <div ref={setSidebar} hidden={sqlDoctor} className={sqlDoctor ? "" : "flex flex-col"} />}
           {!sql && screen === "map" && shot && <h2 className="px-2.5 pt-3.5 pb-1 font-semibold text-fg">Biggest prefixes</h2>}
           {!sql && screen === "map" && view?.children.slice(0, 20).map((g) => (
             <button key={g.name} onClick={() => zoomTo([g.name])} className={`${ROW} h-7 hover:bg-toolbar-hover`}>
@@ -341,8 +357,8 @@ export function App() {
             </button>
           ))}
         </nav>
-        {sql && <Query key={sqlKey} connection={sql} hidden={sqlDoctor} wish={wish?.url === sql.url ? wish : null} sidebar={sidebar} onTransaction={setInTransaction} queries={queries} onQueries={readQueries} inMemory={inMemory} say={setMessage} />}
-        {sql && examinedSql === sqlKey && <SqlDoctor key={`doctor ${sqlKey}`} connection={sql} hidden={!sqlDoctor} onQuery={(text) => write({ url: sql.url, sql: text })} say={setMessage} />}
+        {sql && <Query key={sqlKey} connection={sql} database={database} onDatabase={pickDatabase} hidden={sqlDoctor} wish={wish?.url === sql.url ? wish : null} sidebar={sidebar} onTransaction={setInTransaction} queries={queries} onQueries={readQueries} inMemory={inMemory} say={setMessage} />}
+        {sql && examinedSql === sqlKey && <SqlDoctor key={`doctor ${sqlKey}`} connection={sql} database={database} hidden={!sqlDoctor} onQuery={(text) => write({ url: sql.url, sql: text })} say={setMessage} />}
         {server && current && examined === server.id && <Doctor key={server.id} server={server} env={current.env} readOnly={readOnly} onReadOnly={lock} hidden={screen !== "doctor"} onBrowse={browse} say={setMessage} />}
         {!sql && (screen === "keys" || (screen === "doctor" && !server)) && (
           <main className="flex min-w-0 flex-1">
@@ -432,7 +448,7 @@ export function App() {
       {settings && <SettingsDialog now={settings} onSaved={() => (setSettings(null), setMessage({ kind: "done", text: "Settings saved" }))} onCancel={() => setSettings(null)} />}
       {leaving && (
         <Confirm title="Leave the open transaction?" action="Roll back and leave" onCancel={() => setLeaving(null)} onConfirm={() => (setLeaving(null), open(leaving.to, true, leaving.then))}>
-          <p className="font-normal">Leaving <span className="font-medium text-fg">{current?.name}</span> rolls back what this transaction changed. Commit it first to keep the changes.</p>
+          <p className="font-normal">Leaving <span className="font-medium text-fg">{leaving.to === current ? (database ?? firstDatabase.get(current.url) ?? current.name) : current?.name}</span> rolls back what this transaction changed. Commit it first to keep the changes.</p>
         </Confirm>
       )}
       {message && <Toast message={message} onClose={closeMessage} />}

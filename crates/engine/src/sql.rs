@@ -125,10 +125,41 @@ pub struct Outcome {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Schema {
     pub version: String,
+    /// The database these are in.
+    pub database: String,
+    /// Every schema this user may use, with or without tables.
+    pub schemas: Vec<Namespace>,
     pub tables: Vec<Table>,
     pub links: Vec<Link>,
     /// There are more tables or columns than these.
     pub more: bool,
+}
+
+impl Schema {
+    /// Puts these in place of the tables known for one schema.
+    pub(crate) fn replace(&mut self, schema: &str, tables: &[Table]) {
+        self.tables.retain(|t| t.schema != schema);
+        self.tables.extend_from_slice(tables);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Namespace {
+    pub name: String,
+    /// The server's own, like `pg_catalog` or `sys`. Its tables are read when asked for.
+    pub system: bool,
+}
+
+/// A database on the same server.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct DatabaseName {
+    pub name: String,
+    /// The one this connection is in.
+    pub current: bool,
+    /// This user may connect to it.
+    pub open: bool,
+    /// The server's own, like `master`.
+    pub system: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -225,6 +256,16 @@ impl Database {
 
     pub async fn schema(&self) -> Result<Arc<Schema>> {
         either!(self, db => db.schema().await)
+    }
+
+    /// Every database on this server, also those this user can't open.
+    pub async fn databases(&self) -> Result<Vec<DatabaseName>> {
+        either!(self, db => db.databases().await)
+    }
+
+    /// The tables and views of one schema, which can be the server's own.
+    pub async fn tables_in(&self, schema: &str) -> Result<Vec<Table>> {
+        either!(self, db => db.tables_in(schema).await)
     }
 
     /// How the server would run `sql`, without running it: JSON from

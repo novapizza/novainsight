@@ -9,7 +9,7 @@
 //! It then runs in a transaction that's always rolled back, in case this file
 //! is wrong about something.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -30,7 +30,7 @@ use tokio::sync::Mutex;
 use url::Url;
 
 use crate::address::Way;
-use crate::sql::{BATCH, BATCH_BYTES, Column, Engine, Event, How, LONG, LOOK_UP_LIMIT, Link, LookUp, MAX_BYTES, MAX_COLUMNS, MAX_ROWS, MAX_TABLES, Outcome, Row, Runner, Schema, SqlError, Table, TableColumn, Transaction, Trouble, cut, only_reads_export, size};
+use crate::sql::{BATCH, BATCH_BYTES, Column, DatabaseName, Engine, Event, How, LONG, LOOK_UP_LIMIT, Link, LookUp, MAX_BYTES, MAX_COLUMNS, MAX_ROWS, MAX_TABLES, Namespace, Outcome, Row, Runner, Schema, SqlError, Table, TableColumn, Transaction, Trouble, cut, only_reads_export, size};
 
 type Result<T> = std::result::Result<T, SqlError>;
 
@@ -655,71 +655,65 @@ impl SqlServer {
 
     /// Tables, views and foreign keys this user may see.
     pub async fn schema(&self) -> Result<Arc<Schema>> {
-        // The first column says what each row is about.
+        // The first column says what each row is about. The fixed roles and
+        // `guest` have schemas too, which only count when something is in them.
         let sql = format!("
-select top ({}) 't', o.object_id, s.name, o.name, rtrim(o.type), (select sum(p.rows) from sys.partitions p where p.object_id = o.object_id and p.index_id in (0, 1)), null
-from sys.objects o join sys.schemas s on s.schema_id = o.schema_id where o.type in ('U', 'V') and o.is_ms_shipped = 0 order by s.name, o.name;
-select top ({}) 'c', c.object_id, c.column_id, c.name,
-  coalesce(t.name, type_name(c.user_type_id)) + case
-    when t.name in ('varchar', 'char', 'varbinary', 'binary') then '(' + iif(c.max_length = -1, 'max', cast(c.max_length as varchar(10))) + ')'
-    when t.name in ('nvarchar', 'nchar') then '(' + iif(c.max_length = -1, 'max', cast(c.max_length / 2 as varchar(10))) + ')'
-    when t.name in ('decimal', 'numeric') then '(' + cast(c.precision as varchar(10)) + ',' + cast(c.scale as varchar(10)) + ')'
-    when t.name in ('time', 'datetime2', 'datetimeoffset') then '(' + cast(c.scale as varchar(10)) + ')'
-    else '' end, null, null
-from sys.columns c join sys.objects o on o.object_id = c.object_id left join sys.types t on t.user_type_id = c.system_type_id
-where o.type in ('U', 'V') and o.is_ms_shipped = 0 order by c.object_id, c.column_id;
-select 'k', i.object_id, ic.column_id, null, null, null, null
-from sys.indexes i join sys.index_columns ic on ic.object_id = i.object_id and ic.index_id = i.index_id where i.is_primary_key = 1 and ic.key_ordinal > 0 order by i.object_id, ic.key_ordinal;
+{}
 select 'f', f.object_id, f.parent_object_id, k.parent_column_id, f.referenced_object_id, k.referenced_column_id,
   iif(exists (select 1 from sys.indexes i where i.object_id = f.parent_object_id and i.type in (1, 2) and i.is_disabled = 0 and i.has_filter = 0
     and (select count(*) from sys.foreign_key_columns n where n.constraint_object_id = f.object_id)
       = (select count(*) from sys.index_columns ic join sys.foreign_key_columns n on n.constraint_object_id = f.object_id and n.parent_column_id = ic.column_id
          where ic.object_id = i.object_id and ic.index_id = i.index_id and ic.key_ordinal between 1 and (select count(*) from sys.foreign_key_columns m where m.constraint_object_id = f.object_id))), 1, 0)
 from sys.foreign_keys f join sys.foreign_key_columns k on k.constraint_object_id = f.object_id order by f.name, f.object_id, k.constraint_column_id;
-select 'v', cast(serverproperty('ProductVersion') as nvarchar(40)), null, null, null, null, null;", MAX_TABLES + 1, MAX_COLUMNS + 1);
+select 'v', cast(serverproperty('ProductVersion') as nvarchar(40)), null, null, null, null, null;
+select 'n', s.name, iif(s.name in ('sys', 'INFORMATION_SCHEMA'), 1, 0), null, null, null, null
+from sys.schemas s where s.schema_id < 16384 and s.name <> 'guest' or exists (select 1 from sys.objects o where o.schema_id = s.schema_id and o.type in ('U', 'V') and o.is_ms_shipped = 0) order by 3, s.name;", tables_sql("sys.objects", "sys.columns", "o.is_ms_shipped = 0"));
         let rows = self.look(sql, &[]).await?;
-        let mut schema = Schema::default();
-        let mut at: HashMap<u32, usize> = HashMap::new();
+        let (tables, columns) = tables_from(&rows);
+        let seen: HashSet<u32> = tables.iter().map(|t| t.id).collect();
+        let more = tables.len() > MAX_TABLES || columns > MAX_COLUMNS;
+        let mut schema = Schema { database: self.database.clone(), tables, more, ..Schema::default() };
         let mut last_link = String::new();
-        let mut columns = 0;
         for r in &rows {
             let s = |i: usize| r[i].clone().unwrap_or_default();
-            let id = |i: usize| s(i).parse::<u32>().unwrap_or(0);
-            let num = |i: usize| s(i).parse::<i16>().unwrap_or(0);
             match s(0).as_str() {
-                "t" => {
-                    at.insert(id(1), schema.tables.len());
-                    let kind = if s(4) == "V" { "view" } else { "table" };
-                    schema.tables.push(Table { id: id(1), schema: s(2), name: s(3), kind, rows: s(5).parse().ok().filter(|_| kind == "table"), columns: Vec::new(), key: Vec::new() });
-                }
-                "c" => {
-                    columns += 1;
-                    if let Some(t) = at.get(&id(1)) {
-                        schema.tables[*t].columns.push(TableColumn { num: num(2), name: s(3), kind: s(4) });
-                    }
-                }
-                "k" => {
-                    if let Some(t) = at.get(&id(1)) {
-                        schema.tables[*t].key.push(num(2));
-                    }
-                }
                 "f" => {
                     if last_link != s(1) {
                         last_link = s(1);
-                        schema.links.push(Link { from: id(2), from_columns: Vec::new(), to: id(4), to_columns: Vec::new(), indexed: s(6) == "1" });
+                        schema.links.push(Link { from: id(r, 2), from_columns: Vec::new(), to: id(r, 4), to_columns: Vec::new(), indexed: s(6) == "1" });
                     }
                     let l = schema.links.last_mut().expect("just pushed");
-                    l.from_columns.push(num(3));
-                    l.to_columns.push(num(5));
+                    l.from_columns.push(num(r, 3));
+                    l.to_columns.push(num(r, 5));
                 }
-                _ => schema.version = s(1),
+                "n" => schema.schemas.push(Namespace { name: s(1), system: s(2) == "1" }),
+                "v" => schema.version = s(1),
+                _ => {}
             }
         }
-        schema.more = schema.tables.len() > MAX_TABLES || columns > MAX_COLUMNS;
-        schema.links.retain(|l| at.contains_key(&l.from) && at.contains_key(&l.to));
+        schema.links.retain(|l| seen.contains(&l.from) && seen.contains(&l.to));
         let schema = Arc::new(schema);
         *self.schema.lock().unwrap() = schema.clone();
         Ok(schema)
+    }
+
+    /// Every database on this server, also those this user can't open.
+    pub async fn databases(&self) -> Result<Vec<DatabaseName>> {
+        let sql = "select d.name, iif(d.database_id = db_id(), 1, 0), iif(d.state = 0 and has_dbaccess(d.name) = 1, 1, 0), iif(d.database_id <= 4, 1, 0) from sys.databases d order by d.name";
+        let rows = self.look(sql.into(), &[]).await?;
+        let yes = |r: &Row, i: usize| r[i].as_deref() == Some("1");
+        Ok(rows.iter().map(|r| DatabaseName { name: r[0].clone().unwrap_or_default(), current: yes(r, 1), open: yes(r, 2), system: yes(r, 3) }).collect())
+    }
+
+    /// The tables and views of one schema, which can be the server's own.
+    /// Afterwards [`Self::look_up`] and [`Self::names`] know them too.
+    pub async fn tables_in(&self, schema: &str) -> Result<Vec<Table>> {
+        // `sys` and `INFORMATION_SCHEMA` always have these two numbers.
+        let sql = tables_sql("sys.all_objects", "sys.all_columns", "o.schema_id = schema_id(@p0) and (o.is_ms_shipped = 0 or o.schema_id in (3, 4))");
+        let (mut tables, _) = tables_from(&self.look(sql, &[schema.to_owned()]).await?);
+        tables.truncate(MAX_TABLES);
+        Arc::make_mut(&mut *self.schema.lock().unwrap()).replace(schema, &tables);
+        Ok(tables)
     }
 
     /// Rows by the value of some columns, in the order of the table's columns.
@@ -749,6 +743,64 @@ select 'v', cast(serverproperty('ProductVersion') as nvarchar(40)), null, null, 
         let sql = format!("select {k}, left({}, 80) from {}.{} where {k} in ({})", quoted(&show.name), quoted(&table.schema), quoted(&table.name), list.join(", "), k = quoted(&key.name));
         Ok(self.look(sql, values).await?.into_iter().filter_map(|mut r| Some((r[0].take()?, r[1].take()))).collect())
     }
+}
+
+/// Asks for tables, their columns and their primary keys, for [`tables_from`].
+/// `which` picks among the objects `o`.
+fn tables_sql(objects: &str, columns: &str, which: &str) -> String {
+    format!("
+select top ({}) 't', o.object_id, s.name, o.name, rtrim(o.type), (select sum(p.rows) from sys.partitions p where p.object_id = o.object_id and p.index_id in (0, 1)), null
+from {objects} o join sys.schemas s on s.schema_id = o.schema_id where o.type in ('U', 'V') and {which} order by s.name, o.name;
+select top ({}) 'c', c.object_id, c.column_id, c.name,
+  coalesce(t.name, type_name(c.user_type_id)) + case
+    when t.name in ('varchar', 'char', 'varbinary', 'binary') then '(' + iif(c.max_length = -1, 'max', cast(c.max_length as varchar(10))) + ')'
+    when t.name in ('nvarchar', 'nchar') then '(' + iif(c.max_length = -1, 'max', cast(c.max_length / 2 as varchar(10))) + ')'
+    when t.name in ('decimal', 'numeric') then '(' + cast(c.precision as varchar(10)) + ',' + cast(c.scale as varchar(10)) + ')'
+    when t.name in ('time', 'datetime2', 'datetimeoffset') then '(' + cast(c.scale as varchar(10)) + ')'
+    else '' end, null, null
+from {columns} c join {objects} o on o.object_id = c.object_id left join sys.types t on t.user_type_id = c.system_type_id
+where o.type in ('U', 'V') and {which} order by c.object_id, c.column_id;
+select 'k', i.object_id, ic.column_id, null, null, null, null
+from sys.indexes i join sys.index_columns ic on ic.object_id = i.object_id and ic.index_id = i.index_id where i.is_primary_key = 1 and ic.key_ordinal > 0 order by i.object_id, ic.key_ordinal;", MAX_TABLES + 1, MAX_COLUMNS + 1)
+}
+
+/// A table's number. The server's own tables have negative ones.
+fn id(r: &Row, i: usize) -> u32 {
+    r[i].as_ref().and_then(|v| v.parse::<i32>().ok()).unwrap_or(0).cast_unsigned()
+}
+
+fn num(r: &Row, i: usize) -> i16 {
+    r[i].as_ref().and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+
+/// Tables from the answer to [`tables_sql`], and how many columns were in it.
+fn tables_from(rows: &[Row]) -> (Vec<Table>, usize) {
+    let mut tables: Vec<Table> = Vec::new();
+    let mut at: HashMap<u32, usize> = HashMap::new();
+    let mut columns = 0;
+    for r in rows {
+        let s = |i: usize| r[i].clone().unwrap_or_default();
+        match s(0).as_str() {
+            "t" => {
+                at.insert(id(r, 1), tables.len());
+                let kind = if s(4) == "V" { "view" } else { "table" };
+                tables.push(Table { id: id(r, 1), schema: s(2), name: s(3), kind, rows: s(5).parse().ok().filter(|_| kind == "table"), columns: Vec::new(), key: Vec::new() });
+            }
+            "c" => {
+                columns += 1;
+                if let Some(t) = at.get(&id(r, 1)) {
+                    tables[*t].columns.push(TableColumn { num: num(r, 2), name: s(3), kind: s(4) });
+                }
+            }
+            "k" => {
+                if let Some(t) = at.get(&id(r, 1)) {
+                    tables[*t].key.push(num(r, 2));
+                }
+            }
+            _ => {}
+        }
+    }
+    (tables, columns)
 }
 
 /// The table and column behind a result column.

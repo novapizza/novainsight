@@ -27,7 +27,7 @@ use url::Url;
 
 use crate::address::Way;
 use crate::sql::{BATCH, BATCH_BYTES, Engine, How, LONG, LOOK_UP_LIMIT, MAX_BYTES, MAX_COLUMNS, MAX_ROWS, MAX_TABLES, Runner, cut, only_reads_export, size};
-pub use crate::sql::{Column, Event, Link, LookUp, Outcome, Row, Schema, SqlError, Table, TableColumn, Transaction, Trouble};
+pub use crate::sql::{Column, DatabaseName, Event, Link, LookUp, Namespace, Outcome, Row, Schema, SqlError, Table, TableColumn, Transaction, Trouble};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 impl From<tokio_postgres::Error> for SqlError {
@@ -479,44 +479,48 @@ impl Postgres {
     pub async fn schema(&self) -> Result<Arc<Schema>> {
         let side = self.side().await?;
         let c = side.as_ref().expect("just connected");
-        const SEEN: &str = "c.relkind in ('r','p','v','m','f') and n.nspname not in ('pg_catalog','information_schema') and n.nspname not like 'pg\\_%' and has_schema_privilege(n.oid, 'usage') and not c.relispartition";
-        let (tables, columns, keys, links) = (
-            format!("select c.oid, n.nspname::text, c.relname::text, c.relkind::text, c.reltuples::float8 from pg_class c join pg_namespace n on n.oid = c.relnamespace where {SEEN} order by n.nspname, c.relname limit {}", MAX_TABLES + 1),
-            format!("select a.attrelid, a.attnum, a.attname::text, format_type(a.atttypid, a.atttypmod) from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace where a.attnum > 0 and not a.attisdropped and {SEEN} order by a.attrelid, a.attnum limit {}", MAX_COLUMNS + 1),
-            "select conrelid, conkey from pg_constraint where contype = 'p'",
-            // Partitions repeat their parent's foreign keys, hence conparentid.
-            "select k.conrelid, k.conkey, k.confrelid, k.confkey, exists (select 1 from pg_index i where i.indrelid = k.conrelid and i.indisvalid and i.indpred is null and (i.indkey::int2[])[0:cardinality(k.conkey) - 1] @> k.conkey) from pg_constraint k where k.contype = 'f' and k.conparentid = 0 order by k.conname",
-        );
+        let (tables, columns) = tables_sql("n.nspname not in ('pg_catalog','information_schema') and n.nspname not like 'pg\\_%'");
+        // Partitions repeat their parent's foreign keys, hence conparentid.
+        let links = "select k.conrelid, k.conkey, k.confrelid, k.confkey, exists (select 1 from pg_index i where i.indrelid = k.conrelid and i.indisvalid and i.indpred is null and (i.indkey::int2[])[0:cardinality(k.conkey) - 1] @> k.conkey) from pg_constraint k where k.contype = 'f' and k.conparentid = 0 order by k.conname";
         // The server's version comes along: `show` would need the other protocol.
-        let version = "select split_part(current_setting('server_version'), ' ', 1)";
-        let (t, a, k, l, v) = future::try_join5(c.query(&tables, &[]), c.query(&columns, &[]), c.query(keys, &[]), c.query(links, &[]), c.query_one(version, &[])).await?;
+        let version = "select split_part(current_setting('server_version'), ' ', 1), current_database()::text";
+        let schemas = "select n.nspname::text, n.nspname in ('pg_catalog','information_schema') from pg_namespace n where (n.nspname = 'pg_catalog' or n.nspname not like 'pg\\_%') and has_schema_privilege(n.oid, 'usage') order by 2, n.nspname";
+        let known = future::try_join5(c.query(&tables, &[]), c.query(&columns, &[]), c.query(KEYS, &[]), c.query(links, &[]), c.query_one(version, &[]));
+        let ((t, a, k, l, v), n) = future::try_join(known, c.query(schemas, &[])).await?;
         let more = t.len() > MAX_TABLES || a.len() > MAX_COLUMNS;
-        let mut by: HashMap<u32, Vec<TableColumn>> = HashMap::new();
-        for r in a {
-            by.entry(r.get(0)).or_default().push(TableColumn { num: r.get(1), name: r.get(2), kind: r.get(3) });
-        }
-        let mut keys: HashMap<u32, Vec<i16>> = k.iter().map(|r| (r.get(0), r.get(1))).collect();
-        let tables: Vec<Table> = t
-            .iter()
-            .map(|r| {
-                let (id, rows): (u32, f64) = (r.get(0), r.get(4));
-                let kind = match r.get::<_, &str>(3) {
-                    "v" | "m" => "view",
-                    "f" => "foreign",
-                    _ => "table",
-                };
-                Table { id, schema: r.get(1), name: r.get(2), kind, rows: (rows >= 0.0 && kind != "view").then_some(rows), columns: by.remove(&id).unwrap_or_default(), key: keys.remove(&id).unwrap_or_default() }
-            })
-            .collect();
+        let tables = tables_from(&t, &a, &k);
         let seen: HashSet<u32> = tables.iter().map(|t| t.id).collect();
         let links = l
             .iter()
             .map(|r| Link { from: r.get(0), from_columns: r.get(1), to: r.get(2), to_columns: r.get(3), indexed: r.get(4) })
             .filter(|l| seen.contains(&l.from) && seen.contains(&l.to))
             .collect();
-        let schema = Arc::new(Schema { version: v.get(0), tables, links, more });
+        let schemas = n.iter().map(|r| Namespace { name: r.get(0), system: r.get(1) }).collect();
+        let schema = Arc::new(Schema { version: v.get(0), database: v.get(1), schemas, tables, links, more });
         *self.schema.lock().unwrap() = schema.clone();
         Ok(schema)
+    }
+
+    /// Every database on this server, also those this user can't open.
+    pub async fn databases(&self) -> Result<Vec<DatabaseName>> {
+        let side = self.side().await?;
+        // Templates are left out, unless this is one. A database dropped just now has no privileges to tell, hence coalesce.
+        let sql = "select d.datname::text, d.datname = current_database(), d.datallowconn and coalesce(has_database_privilege(d.oid, 'connect'), false) from pg_database d where not d.datistemplate or d.datname = current_database() order by d.datname";
+        let rows = side.as_ref().expect("just connected").query(sql, &[]).await?;
+        Ok(rows.iter().map(|r| DatabaseName { name: r.get(0), current: r.get(1), open: r.get(2), system: false }).collect())
+    }
+
+    /// The tables and views of one schema, which can be the server's own.
+    /// Afterwards [`Self::look_up`] and [`Self::names`] know them too.
+    pub async fn tables_in(&self, schema: &str) -> Result<Vec<Table>> {
+        let side = self.side().await?;
+        let c = side.as_ref().expect("just connected");
+        let (tables, columns) = tables_sql("n.nspname = $1");
+        let (t, a, k) = future::try_join3(c.query(&tables, &[&schema]), c.query(&columns, &[&schema]), c.query(KEYS, &[])).await?;
+        let mut tables = tables_from(&t, &a, &k);
+        tables.truncate(MAX_TABLES);
+        Arc::make_mut(&mut *self.schema.lock().unwrap()).replace(schema, &tables);
+        Ok(tables)
     }
 
     /// Rows by the value of some columns, in the order of the table's columns.
@@ -540,6 +544,39 @@ impl Postgres {
         })?;
         Ok(rows.iter().map(|r| (0..r.len()).map(|i| r.get(i)).collect()).collect())
     }
+}
+
+/// Every primary key.
+const KEYS: &str = "select conrelid, conkey from pg_constraint where contype = 'p'";
+
+/// Asks for tables and for their columns, in the schemas `which` picks by `n.nspname`.
+fn tables_sql(which: &str) -> (String, String) {
+    let seen = format!("c.relkind in ('r','p','v','m','f') and {which} and has_schema_privilege(n.oid, 'usage') and not c.relispartition");
+    (
+        format!("select c.oid, n.nspname::text, c.relname::text, c.relkind::text, c.reltuples::float8 from pg_class c join pg_namespace n on n.oid = c.relnamespace where {seen} order by n.nspname, c.relname limit {}", MAX_TABLES + 1),
+        format!("select a.attrelid, a.attnum, a.attname::text, format_type(a.atttypid, a.atttypmod) from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace where a.attnum > 0 and not a.attisdropped and {seen} order by a.attrelid, a.attnum limit {}", MAX_COLUMNS + 1),
+    )
+}
+
+/// Tables from the answers to [`tables_sql`] and [`KEYS`].
+fn tables_from(tables: &[tokio_postgres::Row], columns: &[tokio_postgres::Row], keys: &[tokio_postgres::Row]) -> Vec<Table> {
+    let mut by: HashMap<u32, Vec<TableColumn>> = HashMap::new();
+    for r in columns {
+        by.entry(r.get(0)).or_default().push(TableColumn { num: r.get(1), name: r.get(2), kind: r.get(3) });
+    }
+    let mut keys: HashMap<u32, Vec<i16>> = keys.iter().map(|r| (r.get(0), r.get(1))).collect();
+    tables
+        .iter()
+        .map(|r| {
+            let (id, rows): (u32, f64) = (r.get(0), r.get(4));
+            let kind = match r.get::<_, &str>(3) {
+                "v" | "m" => "view",
+                "f" => "foreign",
+                _ => "table",
+            };
+            Table { id, schema: r.get(1), name: r.get(2), kind, rows: (rows >= 0.0 && kind != "view").then_some(rows), columns: by.remove(&id).unwrap_or_default(), key: keys.remove(&id).unwrap_or_default() }
+        })
+        .collect()
 }
 
 /// What `explain` goes in front of the statement, and how long that is in characters.

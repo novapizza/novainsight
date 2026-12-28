@@ -20,11 +20,12 @@ const colours = HighlightStyle.define([
   { tag: tags.comment, color: "var(--color-fg-tertiary)" },
 ]);
 
-const theme = EditorView.theme({
-  "&": { maxHeight: "38vh", minHeight: "104px", color: "var(--color-fg-secondary)", fontSize: "13px" },
+/** `small` is as high as its text, for a statement that's there to be changed a little. */
+const theme = (small: boolean) => EditorView.theme({
+  "&": { maxHeight: small ? "30vh" : "38vh", minHeight: small ? "0" : "104px", color: "var(--color-fg-secondary)", fontSize: "13px" },
   "&.cm-focused": { outline: "none" },
   ".cm-scroller": { fontFamily: "var(--font-mono)", lineHeight: "22px" },
-  ".cm-content": { padding: "12px 0", caretColor: "var(--color-fg)" },
+  ".cm-content": { padding: small ? "8px 0" : "12px 0", caretColor: "var(--color-fg)" },
   ".cm-line": { padding: "0 16px", borderLeft: "2px solid transparent" },
   ".cm-line.cm-now": { borderLeftColor: "var(--color-accent)" },
   ".cm-placeholder": { color: "var(--color-fg-tertiary)" },
@@ -76,6 +77,8 @@ interface Props {
   engine: Engine;
   text: string;
   schema: Schema | null;
+  /** Only as high as its text, and it doesn't take the focus when it appears. */
+  small?: boolean;
   onChange: (text: string) => void;
   onRun: () => void;
   onStop: () => void;
@@ -87,7 +90,7 @@ const language = (schema: Schema | null, engine: Engine) => {
   return sql({ dialect: engine === "sqlserver" ? MSSQL : PostgreSQL, schema: names, defaultSchema: mainSchema(engine) });
 };
 
-export function Editor({ ref, engine, text, schema, onChange, onRun, onStop }: Props) {
+export function Editor({ ref, engine, text, schema, small = false, onChange, onRun, onStop }: Props) {
   const box = useRef<HTMLDivElement>(null);
   const view = useRef<EditorView>(null);
   const names = useRef(new Compartment());
@@ -117,7 +120,7 @@ export function Editor({ ref, engine, text, schema, onChange, onRun, onStop }: P
           placeholder(`Write SQL, then press ${runKey}`),
           names.current.of(language(null, engine)),
           syntaxHighlighting(colours),
-          theme,
+          theme(small),
           now(engine),
           EditorView.updateListener.of((u) => {
             if (!u.docChanged) return;
@@ -129,7 +132,7 @@ export function Editor({ ref, engine, text, schema, onChange, onRun, onStop }: P
       }),
     });
     view.current = v;
-    v.focus();
+    if (!small) v.focus();
     return () => v.destroy();
   }, []);
 

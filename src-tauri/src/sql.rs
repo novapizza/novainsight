@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nova_engine::export::{Exported, Format, export};
-use nova_engine::sql::{Database, Event, LookUp, Outcome, Row, Schema, SqlError, Trouble};
+use nova_engine::sql::{Database, DatabaseName, Event, LookUp, Outcome, Row, Schema, SqlError, Table, Trouble};
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::{State, WebviewWindow};
@@ -30,9 +30,19 @@ fn text(e: SqlError) -> String {
     e.help.map_or(e.message.clone(), |h| format!("{} {h}", e.message))
 }
 
+/// The address in another database of its server, when one is named.
+pub fn placed(url: String, database: Option<String>) -> Result<String> {
+    match database.filter(|d| !d.is_empty()) {
+        Some(d) => nova_engine::address::in_database(&url, &d).map_err(|e| e.to_string()),
+        None => Ok(url),
+    }
+}
+
+/// Opens the database in the address, or `database` on the same server.
 #[tauri::command]
-pub async fn sql_open(url: String, read_only: bool, open: State<'_, Databases>, book: State<'_, Book>) -> Result<Connected> {
+pub async fn sql_open(url: String, read_only: bool, database: Option<String>, open: State<'_, Databases>, book: State<'_, Book>) -> Result<Connected> {
     let (url, production) = book.resolve(&url)?;
+    let url = placed(url, database)?;
     let db = Database::open(&url, production, read_only || production).await.map_err(text)?;
     let name = db.name().to_owned();
     let mut open = open.0.lock().unwrap();
@@ -110,6 +120,17 @@ pub async fn sql_stop(id: u32, open: State<'_, Databases>) -> Result<()> {
 #[tauri::command]
 pub async fn sql_schema(id: u32, open: State<'_, Databases>) -> Result<Arc<Schema>> {
     open.get(id)?.schema().await.map_err(text)
+}
+
+#[tauri::command]
+pub async fn sql_databases(id: u32, open: State<'_, Databases>) -> Result<Vec<DatabaseName>> {
+    open.get(id)?.databases().await.map_err(text)
+}
+
+/// The tables of one schema, for those `sql_schema` only names.
+#[tauri::command]
+pub async fn sql_tables_in(id: u32, schema: String, open: State<'_, Databases>) -> Result<Vec<Table>> {
+    open.get(id)?.tables_in(&schema).await.map_err(text)
 }
 
 /// How the server would run it. Nothing is run, so nothing has to be confirmed.
