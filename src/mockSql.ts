@@ -1,6 +1,6 @@
 // Real plans, of a join on each kind of server.
 import sqlServerPlan from "./planSamples/ms-join.xml?raw";
-import postgresPlan from "./planSamples/pg-join.json?raw";
+import postgresPlan from "./planSamples/pg-verbose.json?raw";
 import type { Column, Outcome, Row, Schema, SqlApi, SqlError, Table } from "./sqlApi";
 
 const table = (id: number, name: string, rows: number, columns: [string, string][], key = [1]): Table => ({ id, schema: "public", name, kind: "table", rows, key, columns: columns.map(([n, type], i) => ({ num: i + 1, name: n, type })) });
