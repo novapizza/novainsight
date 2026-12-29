@@ -307,3 +307,28 @@ async fn a_second_connection_follows_rows_once_it_read_the_tables() {
     assert_eq!(second.look_up(&look).await.unwrap().len(), 1);
     assert_eq!(second.names(orders.id, 1, 1, vec!["90412".into()]).await.unwrap().len(), 1);
 }
+
+#[tokio::test]
+#[ignore = "needs the local test servers"]
+async fn statements_of_a_script_run_one_after_the_other() {
+    let db = Postgres::open(URL, false, false).await.unwrap();
+    // As the editor sends them: one at a time, with the comments inside them.
+    let script = [
+        "SHOW shared_preload_libraries",
+        "SELECT r.rolname,\n       r.rolconnlimit -- isn't it; so\n  FROM pg_roles r WHERE r.rolname = 'nova'",
+        "BEGIN",
+        "CREATE SCHEMA nova_script",
+        "CREATE TABLE nova_script.t (n int)",
+        "INSERT INTO nova_script.t VALUES (1), (2)",
+        "SELECT count(*) /* both; */ FROM nova_script.t",
+        "ROLLBACK",
+    ];
+    let mut got = Vec::new();
+    for sql in script {
+        let (o, rows) = run(&db, sql).await.unwrap();
+        got.push((o.has_columns, o.rows, o.transaction, rows.first().and_then(|r| r[0].clone())));
+    }
+    assert!(got[0].0 && got[1].3.as_deref() == Some("nova"));
+    assert_eq!((got[2].2, got[5].1, got[6].3.as_deref(), got[7].2), (Transaction::Open, 2, Some("2"), Transaction::None));
+    assert_eq!(first(&run(&db, "select count(*) from pg_namespace where nspname = 'nova_script'").await.unwrap().1), "0");
+}

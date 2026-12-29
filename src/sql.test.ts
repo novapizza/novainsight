@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import { mockSchema as schema } from "./mockSql";
-import { arrange, describe, fileName, firstRows, ident, offsetOf, outcomeText, startAt, statementAt, statements, trailSql, ways } from "./sql";
+import { arrange, brief, describe, fileName, firstRows, ident, offsetOf, outcomeText, script, startAt, statementAt, statements, trailSql, ways } from "./sql";
 import type { Column } from "./sqlApi";
 
 const cut = (t: string, engine: "postgres" | "sqlserver" = "postgres") => statements(t, engine).map((r) => t.slice(r.from, r.to));
@@ -31,6 +31,63 @@ test("runs the statement at the cursor", () => {
   const t = "select 1;\nselect 2;\n";
   expect([0, 9, 10, 20].map((p) => statementAt(t, p)?.from)).toEqual([0, 0, 10, 10]);
   expect(statementAt("  ", 1)).toBeUndefined();
+});
+
+test("a comment on its own lines goes with the statement below it", () => {
+  const t = "select 1; -- one\n\n-- about\n/* two */\nselect 2;\n-- the end";
+  const at = (part: string) => t.slice(statementAt(t, t.indexOf(part) + 1)!.from).slice(0, 8);
+  expect(["-- one", "-- about", "/* two", "select 2", "-- the end"].map(at)).toEqual(["select 1", "select 2", "select 2", "select 2", "select 2"]);
+});
+
+// How people keep a change to run by hand: comments everywhere, and lines for psql.
+const SCRIPT = `-- Why: the receiver logs "it doesn't exist"; see #33
+--   psql "host=<writer> user=<me>" -f this.sql
+
+\\set ON_ERROR_STOP on
+\\echo '== 1. Pre-checks; read-only =='
+SELECT current_database() AS db, version();
+SHOW shared_preload_libraries;                 -- must hold it; if not, STOP
+SELECT r.rolname,
+       r.rolconnlimit -- isn't it; so
+  FROM pg_roles r WHERE r.rolname = 'monitor';
+
+\\echo '== 2. It's the change
+BEGIN;
+CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
+-- A no-op; here in case.
+GRANT pg_read_all_stats TO monitor;
+COMMIT;
+-- Optional: SET ROLE monitor; RESET ROLE;
+-- Rollback: DROP EXTENSION pg_stat_statements;  -- removes the view
+`;
+
+test("runs a script with comments and lines for psql", () => {
+  const list = (t: string, engine: "postgres" | "sqlserver" = "postgres") => script(t, engine).ranges.map((r) => t.slice(r.from, r.to));
+  expect(list(SCRIPT).map(brief)).toEqual([
+    "SELECT current_database() AS db, version()",
+    "SHOW shared_preload_libraries",
+    "SELECT r.rolname, r.rolconnlimit FROM pg_roles r WHERE r.rol",
+    "BEGIN",
+    "CREATE EXTENSION IF NOT EXISTS pg_stat_statements",
+    "GRANT pg_read_all_stats TO monitor",
+    "COMMIT",
+  ]);
+  expect(script(SCRIPT, "postgres").refused).toBeUndefined();
+  // Leaving these out would change what the script does.
+  for (const line of ["\\c other", "\\i more.sql", "\\set AUTOCOMMIT off", "\\if :x", "\\copy t from 'f'", "\\echoes"]) {
+    const t = `select 1;\n${line}\ndrop table t;`;
+    const { refused } = script(t, "postgres");
+    expect(refused && t.slice(refused.from, refused.to)).toBe(line);
+  }
+  const ms = "declare @x int = 1; select @x;\nGO -- next\ninsert t values (1); select @@rowcount;\nGO 1\n";
+  expect(list(ms, "sqlserver")).toEqual(["declare @x int = 1; select @x", "insert t values (1); select @@rowcount"]);
+  expect(script(ms, "sqlserver").refused).toBeUndefined();
+  expect(script("insert t values (1)\ngo 5", "sqlserver").refused).toEqual({ from: 20, to: 24 });
+});
+
+test("keeps a function with an unquoted body whole", () => {
+  const f = "create function f(a int) returns int begin atomic select 1; select case when a > 1 then 2 end; end";
+  expect(cut(`${f}; begin; select 1; end; select 2`)).toEqual([f, "begin", "select 1", "end", "select 2"]);
 });
 
 test("finds an error behind characters that take two units", () => {

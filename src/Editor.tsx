@@ -8,7 +8,7 @@ import { Decoration, type DecorationSet, EditorView, keymap, placeholder, ViewPl
 import { tags } from "@lezer/highlight";
 import { type Ref, useEffect, useImperativeHandle, useRef } from "react";
 import type { Engine } from "./api";
-import { mainSchema, statementAt, statements } from "./sql";
+import { mainSchema, script, statementAt, statements } from "./sql";
 import type { Schema } from "./sqlApi";
 
 export const runKey = /mac/i.test(navigator.platform) ? "⌘ ↵" : "Ctrl ↵";
@@ -63,6 +63,9 @@ const now = (engine: Engine) => ViewPlugin.fromClass(
 export interface EditorHandle {
   /** What to run: the selection, or the statement at the cursor. */
   chosen(): { sql: string; from: number; saved?: number } | null;
+  /** What Run runs, one after the other: all of the selection, or the statement
+   *  at the cursor. Marks a line that can't be run here, and says so. */
+  script(): { list: { sql: string; from: number }[]; refused?: string };
   /** Puts a statement after the others, or in place of `old` when nothing else is there. */
   put(sql: string, old: string, saved?: number): { sql: string; from: number };
   /** Remembers which saved query the statement at `from` is. */
@@ -89,6 +92,13 @@ const language = (schema: Schema | null, engine: Engine) => {
   for (const t of schema?.tables ?? []) (names[t.schema] ??= {})[t.name] = t.columns.map((c) => c.name);
   return sql({ dialect: engine === "sqlserver" ? MSSQL : PostgreSQL, schema: names, defaultSchema: mainSchema(engine) });
 };
+
+function setProblem(v: EditorView, at: number, message: string) {
+  const from = Math.min(at, v.state.doc.length);
+  const word = v.state.wordAt(from);
+  const to = Math.min(word?.to ?? from + 1, v.state.doc.length);
+  v.dispatch(setDiagnostics(v.state, [{ from, to, severity: "error", message }]), { selection: { anchor: from }, scrollIntoView: true });
+}
 
 export function Editor({ ref, engine, text, schema, small = false, onChange, onRun, onStop }: Props) {
   const box = useRef<HTMLDivElement>(null);
@@ -152,6 +162,24 @@ export function Editor({ ref, engine, text, schema, small = false, onChange, onR
       const saved = [...marks.current].find(([, at]) => at >= range.from && at < range.to)?.[0];
       return { sql: text.slice(range.from, range.to), from: range.from, saved };
     },
+    script() {
+      // What was wrong the last time may not be any more.
+      view.current!.dispatch(setDiagnostics(view.current!.state, []));
+      const { state } = view.current!;
+      const s = state.selection.main;
+      if (s.empty) {
+        const text = state.doc.toString();
+        const at = statementAt(text, s.head, engine);
+        return { list: at ? [{ sql: text.slice(at.from, at.to), from: at.from }] : [] };
+      }
+      const text = state.sliceDoc(s.from, s.to);
+      const { ranges, refused } = script(text, engine);
+      if (!refused) return { list: ranges.map((r) => ({ sql: text.slice(r.from, r.to), from: s.from + r.from })) };
+      const line = text.slice(refused.from, refused.to).trim();
+      const message = engine === "sqlserver" ? `“${line}” would run a batch several times, which isn’t supported here. Nothing was run.` : `“${line.split(/\s/)[0]}” is a command for psql, which isn’t supported here. Nothing was run.`;
+      setProblem(view.current!, s.from + refused.from, message);
+      return { list: [], refused: message };
+    },
     put(add, old, saved) {
       const v = view.current!;
       const text = v.state.doc.toString();
@@ -167,13 +195,7 @@ export function Editor({ ref, engine, text, schema, small = false, onChange, onR
       return { sql: add, from: safe.length };
     },
     mark: (from, saved) => void marks.current.set(saved, from),
-    fail(at, message) {
-      const v = view.current!;
-      const from = Math.min(at, v.state.doc.length);
-      const word = v.state.wordAt(from);
-      const to = Math.min(word?.to ?? from + 1, v.state.doc.length);
-      v.dispatch(setDiagnostics(v.state, [{ from, to, severity: "error", message }]), { selection: { anchor: from }, scrollIntoView: true });
-    },
+    fail: (at, message) => setProblem(view.current!, at, message),
     focus: () => view.current?.focus(),
   }), [engine]);
 

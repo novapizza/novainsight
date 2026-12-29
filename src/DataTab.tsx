@@ -42,6 +42,12 @@ export function DataTab({ db, failed, engine, schema, table, hidden, onKeep, onE
     },
   });
   const chosen = (): What => editor.current?.chosen() ?? { sql, from: null };
+  const runChosen = () => {
+    if (!db || r.running) return;
+    const { list, refused } = editor.current?.script() ?? { list: [] };
+    if (refused) r.refuse(refused);
+    else r.start(list.length ? list : { sql, from: null });
+  };
   /** The connection the rows were asked on, so they're asked once. */
   const begun = useRef<number | null>(null);
   useEffect(() => {
@@ -58,7 +64,7 @@ export function DataTab({ db, failed, engine, schema, table, hidden, onKeep, onE
   return (
     <div role="tabpanel" aria-label={table.name} hidden={hidden} className={hidden ? "" : "flex min-h-0 flex-1 flex-col"}>
       <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2.5 border-b border-line bg-toolbar p-2.5">
-        {r.running ? <button className={BUTTON} disabled={r.stopping} onClick={r.stop}><Square size={16} /> Stop</button> : <button className={ACCENT_BUTTON} disabled={!db} title="Run the statement below again. It only reads." onClick={() => r.start(chosen())}><Play size={16} /> Run</button>}
+        {r.running ? <button className={BUTTON} disabled={r.stopping} onClick={r.stop}><Square size={16} /> Stop</button> : <button className={ACCENT_BUTTON} disabled={!db} title="Run the statement below again. It only reads." onClick={runChosen}><Play size={16} /> Run</button>}
         <kbd className="rounded-md border border-line px-1.5 py-0.5 font-sans text-[10px]">{r.running ? "Esc" : runKey}</kbd>
         <button className={BUTTON} disabled={!db || r.running || r.planning} title="See how the server would run it, without running it" onClick={() => r.explain(chosen())}><Waypoints size={16} /> Explain</button>
         <Status r={r} failed={failed} />
@@ -67,7 +73,7 @@ export function DataTab({ db, failed, engine, schema, table, hidden, onKeep, onE
           <button className={BUTTON} title="Put this statement in the Query tab, which can write and hold a transaction" onClick={() => onEdit(chosen().sql)}><SquareTerminal size={16} /> Open in Query</button>
         </div>
       </div>
-      <Editor ref={editor} small engine={engine} text={sql} schema={schema} onChange={(text) => setChanged(text !== sql)} onRun={() => r.start(chosen())} onStop={r.stop} />
+      <Editor ref={editor} small engine={engine} text={sql} schema={schema} onChange={(text) => setChanged(text !== sql)} onRun={runChosen} onStop={r.stop} />
       <ResultArea r={r} failed={failed} idle="" />
     </div>
   );
