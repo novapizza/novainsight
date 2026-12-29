@@ -117,7 +117,7 @@ While you work on the app itself, `npm run app` also lists the connections in `d
 - Time: a query on PostgreSQL or SQL Server is stopped after a minute. Settings goes from 10 seconds to an hour, never to "no limit". The engine keeps the time, so SQL can't switch it off. It's in `settings.json` in the app's data folder.
 - Stop, the time limit and the memory limit work alike: the server is asked to stop, again every second. If it hasn't after 10 seconds, the connection is closed, which rolls back an open transaction. The server may need longer to notice.
 - Memory: results stop at 10,000 rows or 32 MB, counting 24 bytes for each cell. Values are cut at 64 KB. The drivers read a whole row before the engine sees it, so a query is also stopped when it makes the app grow by 256 MB. The list of tables stops at 20,000 tables or 200,000 columns, and the map at 100,000 prefixes.
-- Each tab keeps the last result it got. It's let go when the next one comes, when the tab closes, or when you open another connection or database. A table's tab holds 100 rows.
+- Each tab keeps the results of its last run. They're let go when the next one comes, when the tab closes, or when you open another connection or database. A table's tab holds 100 rows.
 
 ## How Query works
 
@@ -130,13 +130,16 @@ While you work on the app itself, `npm run app` also lists the connections in `d
 - Results show as a grid or as raw text, one line per row. "Copy rows" copies all shown rows with tabs between the cells, for a spreadsheet.
 
 - Exporting to CSV or JSON runs the query again and writes every row, whole, straight to the file, so size doesn't matter. The time limit applies. Because it runs twice, only queries that just read can be exported, also where edits are allowed. The file appears when it's complete. In CSV, NULL is nothing and empty text is `""`; text that a spreadsheet would run gets an apostrophe in front, unless you turn that off. In JSON, equal column names get a number.
-- Ctrl or ⌘ Enter runs the selection, or the statement at the cursor, one at a time. Esc stops it. In the results, arrow keys move, Enter follows an underlined value and Ctrl or ⌘ C copies one.
+- Ctrl or ⌘ Enter runs the statement at the cursor, or everything that's selected. A comment on lines of its own counts as part of the statement below it. Esc stops it. In the results, arrow keys move, Enter follows an underlined value and Ctrl or ⌘ C copies one.
 - A query that only reads is ended when its result is full. Sorting and filtering work on the rows shown.
 - Underlined values are primary and foreign keys. The trail looks rows up on a second connection that is always read only and gives up after 5 seconds, so on PostgreSQL it doesn't see what an open transaction changed. On SQL Server it reads uncommitted data, so that locks never make it wait.
 - PostgreSQL: on a read-only connection every statement runs in a read-only transaction, so PostgreSQL itself refuses writes, also those inside functions. When edits are allowed on production, statements are tried read only first, and what writes needs a yes.
 - SQL Server has no such transactions. There the engine reads the SQL, and only batches that are certain to just read (`SELECT`, `WITH`, `DECLARE`) run on a read-only connection. They're rolled back afterwards. Anything else counts as a write, also harmless procedures like `sp_who`.
 - Both guard against mistakes. They don't replace a database user with fewer rights.
-- SQL Server: `GO` on its own line ends a batch. A batch with variables or blocks runs as a whole. Of several results, the last one is shown.
+- Selected statements run one after the other, up to the first that goes wrong, which is marked in the editor. Those before it have run: put `begin` and `commit` around them if it's all or nothing. Every result gets a tab, with its number of rows. A run keeps up to 50 results, or 64 million characters. The time limit is for each statement.
+- On production, the first statement that needs a yes shows what's left of the script, and the yes is for all of it. Statements before it only read, or began a transaction.
+- Scripts for `psql` can hold lines like `\echo`, `\timing` or `\set ON_ERROR_STOP on`, which are passed over. Others, like `\c` or `\i`, would change what the script does. With one of those selected, nothing is run.
+- SQL Server: `GO` on its own line ends a batch, and a selection runs one batch at a time, so `@@rowcount` and variables work. Without a selection the statement at the cursor runs, or the whole batch if it has variables or blocks. `GO 5` isn't supported. In a batch that only reads, end each statement with a semicolon: without them, one that returns more than 10,000 rows ends the batch.
 - PostgreSQL's `COPY` and parameters like `$1` aren't supported.
 - Ctrl or ⌘ S saves the selection, or the statement at the cursor, under a name. Saved queries belong to a connection, are listed above its tables, and are deleted with it. Up to 1,000 of 64 KB each. Saving under a name that's taken replaces that query.
 - What you write in the Query tab is kept for each database of a connection, up to 1 MB for the connection, and is back the next time you open it. A statement names the tables of one database, so it doesn't follow you to another. What's changed in a table's tab isn't kept. It's written to disk within half a second.

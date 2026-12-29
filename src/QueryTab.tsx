@@ -52,7 +52,6 @@ interface Props {
 export function QueryTab({ ref, connection, database, db, failed, back, schema, hidden, wish, onTransaction, onChanged, queries, onQueries, inMemory, say }: Props) {
   const production = connection.env === "Production";
   const [readOnly, setReadOnly] = useState(production);
-  const [asking, setAsking] = useState<What | null>(null);
   /** What was in the editor last time. null until it's read. */
   const [draft, setDraft] = useState<string | null>(null);
   const [saving, setSaving] = useState<{ sql: string; from: number; query?: SavedQuery; editing?: boolean } | null>(null);
@@ -62,19 +61,30 @@ export function QueryTab({ ref, connection, database, db, failed, back, schema, 
   const wrong = (what: What, e: { position: number | null; message: string }) => {
     if (e.position && what.from !== null) editor.current?.fail(what.from + offsetOf(what.sql, e.position), e.message);
   };
+  /** A statement of this run may have changed which tables there are. */
+  const changed = useRef(false);
   const r = useResults({
     db,
     engine: connection.engine,
     schema,
     say,
-    onAsk: setAsking,
     onWrong: wrong,
     onDone(what, o) {
       if (what.from !== null) remember(connection.url, what.sql, o.elapsedMs, o.rows);
-      if (/\b(create|alter|drop|comment|rollback|sp_rename)\b/i.test(what.sql)) onChanged();
+      if (/\b(create|alter|drop|comment|rollback|sp_rename)\b/i.test(what.sql)) changed.current = true;
+    },
+    onEnd() {
+      if (changed.current) onChanged();
+      changed.current = false;
     },
   });
-  const { running, planning, transaction, start, stop } = r;
+  const { running, planning, transaction, asking, start, stop } = r;
+  const runChosen = () => {
+    if (!db || running || !editor.current) return;
+    const { list, refused } = editor.current.script();
+    if (refused) r.refuse(refused);
+    else start(list);
+  };
 
   useEffect(() => {
     let live = true;
@@ -154,7 +164,7 @@ export function QueryTab({ ref, connection, database, db, failed, back, schema, 
   return (
     <div role="tabpanel" aria-label="Query" hidden={hidden} className={hidden ? "" : "flex min-h-0 flex-1 flex-col"}>
       <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2.5 border-b border-line bg-toolbar p-2.5">
-        {running ? <button className={BUTTON} disabled={r.stopping} onClick={stop}><Square size={16} /> Stop</button> : <button className={ACCENT_BUTTON} disabled={!db} onClick={() => start(editor.current?.chosen() ?? null)}><Play size={16} /> Run</button>}
+        {running ? <button className={BUTTON} disabled={r.stopping} onClick={stop}><Square size={16} /> Stop</button> : <button className={ACCENT_BUTTON} disabled={!db} onClick={runChosen}><Play size={16} /> Run</button>}
         <kbd className="rounded-md border border-line px-1.5 py-0.5 font-sans text-[10px]">{running ? "Esc" : runKey}</kbd>
         <button className={BUTTON} disabled={!db || running || planning} title="See how the server would run it, without running it" onClick={() => r.explain(editor.current?.chosen() ?? null)}><Waypoints size={16} /> Explain</button>
         <Status r={r} failed={failed} />
@@ -171,7 +181,7 @@ export function QueryTab({ ref, connection, database, db, failed, back, schema, 
           {production && db && <ReadOnly on={readOnly} onChange={lock} what="You’ll confirm each statement that writes." />}
         </div>
       </div>
-      {draft === null ? <div className="h-[105px] shrink-0 border-b border-line" /> : <Editor ref={editor} engine={connection.engine} text={draft} schema={schema} onChange={(t) => drafts.set(connection.url, database, t)} onRun={() => start(editor.current?.chosen() ?? null)} onStop={stop} />}
+      {draft === null ? <div className="h-[105px] shrink-0 border-b border-line" /> : <Editor ref={editor} engine={connection.engine} text={draft} schema={schema} onChange={(t) => drafts.set(connection.url, database, t)} onRun={runChosen} onStop={stop} />}
       <ResultArea r={r} failed={failed} idle="Pick a table, or write a query">{back}</ResultArea>
       {saving && (
         <SaveQuery
@@ -192,9 +202,9 @@ export function QueryTab({ ref, connection, database, db, failed, back, schema, 
         />
       )}
       {asking && (
-        <Confirm title="Run this on production?" action="Run on production" onCancel={() => setAsking(null)} onConfirm={() => (setAsking(null), start(asking, true))}>
-          <p className="font-normal">It writes to <span className="font-medium text-fg">{connection.name}</span>, or can’t be checked first.</p>
-          <pre className="max-h-60 overflow-auto rounded-lg border border-line bg-content p-3 font-mono text-[11px] leading-[18px] whitespace-pre-wrap text-fg select-text">{asking.sql}</pre>
+        <Confirm title="Run this on production?" action="Run on production" onCancel={() => r.answer(false)} onConfirm={() => r.answer(true)}>
+          <p className="font-normal">{asking.rest.length > 1 ? "The first of these" : "It"} writes to <span className="font-medium text-fg">{connection.name}</span>, or can’t be checked first.{asking.rest.length > 1 && ` All ${asking.rest.length} run, without asking again.`}</p>
+          <pre className="max-h-60 overflow-auto rounded-lg border border-line bg-content p-3 font-mono text-[11px] leading-[18px] whitespace-pre-wrap text-fg select-text">{asking.rest.map((w) => w.sql).join(connection.engine === "sqlserver" ? "\nGO\n" : ";\n\n")}</pre>
         </Confirm>
       )}
     </div>

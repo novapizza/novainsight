@@ -75,7 +75,7 @@ async fn runs_batches() {
     assert_eq!(columns.iter().map(|c| (c.name.as_str(), c.table.is_some(), c.num, c.numeric)).collect::<Vec<_>>(), [("id", true, Some(1), true), ("n", false, None, true), ("name", true, Some(2), false)]);
 
     let (o, rows) = run(&db, "declare @x int = 3; print 'hello'; select 1; select @x + 1").await.unwrap();
-    assert_eq!((first(&rows), o.notices.len(), o.notices[0].as_str()), ("4", 2, "hello"));
+    assert_eq!((first(&rows), o.notices.len(), o.notices[0].as_str()), ("4", 1, "hello"));
     let (o, rows) = run(&db, "select * from dbo.orders where 1 = 0").await.unwrap();
     assert_eq!((o.has_columns, rows.len()), (true, 0));
     let e = run(&db, "select id,\n nmae from dbo.orders").await.unwrap_err();
@@ -89,6 +89,16 @@ async fn runs_batches() {
         assert!(o.truncated && rows.len() == 10_000 && o.rows == 10_000 && o.elapsed_ms < 3000.0, "{o:?}");
         assert_eq!(first(&run(&db, "select 7").await.unwrap().1), "7");
     }
+    // A full result doesn't keep the next statement from running.
+    let mut results: Vec<usize> = Vec::new();
+    let o = db
+        .run("select value from generate_series(1, 10001); select 2 -- done;", false, LIMIT, |e| match e {
+            Event::Columns(_) => results.push(0),
+            Event::Rows(r) => *results.last_mut().unwrap() += r.len(),
+        })
+        .await
+        .unwrap();
+    assert_eq!((results, o.truncated, o.notices), (vec![10_000, 1], false, vec!["Result 1 has more rows than the 10000 shown.".to_owned()]));
     let (o, rows) = run(&db, "select value from generate_series(1, 10000)").await.unwrap();
     assert_eq!((o.truncated, rows.len()), (false, 10_000));
 }

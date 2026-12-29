@@ -486,7 +486,8 @@ impl SqlServer {
             fetch(client, begin.into(), &[], None).await?;
         }
         let r = match self.runner.go_on() {
-            Ok(()) => self.stream(client, sql, reads, export, &sources, &cancel, on).await,
+            // Ended early, the statements that follow wouldn't run.
+            Ok(()) => self.stream(client, sql, reads && words.as_deref().is_some_and(is_single), export, &sources, &cancel, on).await,
             Err(_) => Err(Error::OperationCancelledError("stopped".into())),
         };
         *self.cancel.lock().unwrap() = None;
@@ -526,6 +527,9 @@ impl SqlServer {
                 StatementResult::End => break,
                 StatementResult::NoRows { rows_affected } => changed += rows_affected.unwrap_or(0),
                 StatementResult::Rows => {
+                    if out.truncated {
+                        out.notices.push(format!("Result {results} has more rows than the {} shown.", out.rows));
+                    }
                     results += 1;
                     (out.rows, out.truncated) = (0, false);
                     let meta = client.get_metadata();
@@ -571,9 +575,6 @@ impl SqlServer {
             at = client.advance().await?;
         }
         notices(client, &mut out.notices);
-        if results > 1 {
-            out.notices.push(format!("This returned {results} results. Only the last one is shown."));
-        }
         client.close_query().await?;
         out.has_columns = results > 0;
         if results == 0 {
@@ -949,6 +950,11 @@ fn only_reads(words: &[String]) -> bool {
             // Takes a number from a sequence, for good.
             || (w == "next" && at(i + 1) == "value")
     })
+}
+
+/// No semicolon has a statement on both sides.
+fn is_single(words: &[String]) -> bool {
+    words.split(|w| w == ";").filter(|s| !s.is_empty()).count() < 2
 }
 
 /// Only begins or ends a transaction. What was written in it has been confirmed.
